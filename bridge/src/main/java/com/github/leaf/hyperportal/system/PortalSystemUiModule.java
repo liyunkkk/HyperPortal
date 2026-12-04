@@ -1010,7 +1010,6 @@ public final class PortalSystemUiModule {
         private final WindowManager mWindowManager;
         private FrameLayout mContainer;
         private WindowManager.LayoutParams mParams;
-        private BroadcastReceiver mRestartReceiver;
         private GlowView mGlowView;
         private boolean mDragGlowEnabled = DEFAULT_DRAG_GLOW_ENABLED;
         private boolean mDragGlowConfigReceived;
