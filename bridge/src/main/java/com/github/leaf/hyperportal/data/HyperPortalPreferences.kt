@@ -13,6 +13,9 @@ object HyperPortalPreferences {
     const val KEY_MASTER_SWITCH = "master_switch"
     const val DEFAULT_MASTER_SWITCH = true
 
+    const val KEY_DRAG_GLOW_ENABLED = "drag_glow_enabled"
+    const val DEFAULT_DRAG_GLOW_ENABLED = true
+
     const val KEY_LANDSCAPE_TRIGGER = "landscape_trigger"
     const val DEFAULT_LANDSCAPE_TRIGGER = false
 
@@ -30,6 +33,12 @@ object HyperPortalPreferences {
     const val DEFAULT_TOUCH_SLOP = 24
     const val MIN_TOUCH_SLOP = 8
     const val MAX_TOUCH_SLOP = 48
+
+    const val KEY_IMMEDIATE_DRAG_SHADOW = "immediate_drag_shadow"
+    const val DEFAULT_IMMEDIATE_DRAG_SHADOW = false
+
+    const val KEY_LONG_PRESS_HAPTIC = "long_press_haptic"
+    const val DEFAULT_LONG_PRESS_HAPTIC = false
 
     /**
      * Drop guard: when a HyperPortal drag is released over the very window it
@@ -51,7 +60,15 @@ object HyperPortalPreferences {
     const val KEY_TRIGGER_POSITION = "trigger_position"
     const val POSITION_BOTTOM = "bottom"
     const val POSITION_RIGHT = "right"
+    const val POSITION_TOP = "top"
     const val DEFAULT_TRIGGER_POSITION = POSITION_BOTTOM
+    const val KEY_TRANSFER_DOCK_ISLAND = "transfer_dock_island"
+
+    const val KEY_ISLAND_HOVER_DURATION = "island_hover_duration"
+    const val DEFAULT_ISLAND_HOVER_DURATION = 500
+    const val MIN_ISLAND_HOVER_DURATION = 100
+    const val MAX_ISLAND_HOVER_DURATION = 2000
+    const val ISLAND_HOVER_DURATION_STEP = 50
 
     const val KEY_BLACKLIST = "gesture_blacklist"
 
@@ -119,14 +136,19 @@ object HyperPortalPreferences {
 
     data class Config(
         val masterSwitch: Boolean,
+        val dragGlowEnabled: Boolean,
         val landscapeTrigger: Boolean,
         val edgeScrollMargin: Int,
         val longPressDuration: Int,
         val touchSlop: Int,
+        val immediateDragShadow: Boolean,
+        val longPressHaptic: Boolean,
         val sameWindowGuard: Boolean,
         val colorosConsumeAnim: Boolean,
         val triggerThreshold: Int,
         val triggerPosition: String,
+        val islandHoverDuration: Int,
+        val transferDockIsland: Boolean,
         val blacklist: Set<String>,
         val preloadTextSegmenter: Boolean,
         val targetLimit: Int,
@@ -165,14 +187,27 @@ object HyperPortalPreferences {
         }
         return Config(
             masterSwitch = prefs.getBoolean(KEY_MASTER_SWITCH, DEFAULT_MASTER_SWITCH),
+            dragGlowEnabled = prefs.getBoolean(KEY_DRAG_GLOW_ENABLED, DEFAULT_DRAG_GLOW_ENABLED),
             landscapeTrigger = prefs.getBoolean(KEY_LANDSCAPE_TRIGGER, DEFAULT_LANDSCAPE_TRIGGER),
             edgeScrollMargin = prefs.getInt(KEY_EDGE_SCROLL_MARGIN, DEFAULT_EDGE_SCROLL_MARGIN),
             longPressDuration = prefs.getInt(KEY_LONG_PRESS_DURATION, DEFAULT_LONG_PRESS_DURATION),
             touchSlop = prefs.getInt(KEY_TOUCH_SLOP, DEFAULT_TOUCH_SLOP),
+            immediateDragShadow = prefs.getBoolean(
+                KEY_IMMEDIATE_DRAG_SHADOW,
+                DEFAULT_IMMEDIATE_DRAG_SHADOW,
+            ),
+            longPressHaptic = prefs.getBoolean(
+                KEY_LONG_PRESS_HAPTIC,
+                DEFAULT_LONG_PRESS_HAPTIC,
+            ),
             sameWindowGuard = prefs.getBoolean(KEY_SAME_WINDOW_GUARD, DEFAULT_SAME_WINDOW_GUARD),
             colorosConsumeAnim = prefs.getBoolean(KEY_COLOROS_CONSUME_ANIM, DEFAULT_COLOROS_CONSUME_ANIM),
             triggerThreshold = prefs.getInt(KEY_TRIGGER_THRESHOLD, DEFAULT_TRIGGER_THRESHOLD),
             triggerPosition = prefs.getString(KEY_TRIGGER_POSITION, DEFAULT_TRIGGER_POSITION) ?: DEFAULT_TRIGGER_POSITION,
+            islandHoverDuration = normalizeIslandHoverDuration(
+                prefs.getInt(KEY_ISLAND_HOVER_DURATION, DEFAULT_ISLAND_HOVER_DURATION),
+            ),
+            transferDockIsland = prefs.getBoolean(KEY_TRANSFER_DOCK_ISLAND, false),
             blacklist = prefs.getStringSet(KEY_BLACKLIST, emptySet())?.toSet() ?: emptySet(),
             preloadTextSegmenter = prefs.getBoolean(
                 KEY_PRELOAD_TEXT_SEGMENTER,
@@ -202,6 +237,11 @@ object HyperPortalPreferences {
         notifyChanged(context)
     }
 
+    fun setDragGlowEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_DRAG_GLOW_ENABLED, enabled) }
+        notifyChanged(context)
+    }
+
     fun setLandscapeTrigger(context: Context, enabled: Boolean) {
         getPrefs(context).edit { putBoolean(KEY_LANDSCAPE_TRIGGER, enabled) }
         notifyChanged(context)
@@ -225,6 +265,16 @@ object HyperPortalPreferences {
         notifyChanged(context)
     }
 
+    fun setImmediateDragShadow(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_IMMEDIATE_DRAG_SHADOW, enabled) }
+        notifyChanged(context)
+    }
+
+    fun setLongPressHaptic(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_LONG_PRESS_HAPTIC, enabled) }
+        notifyChanged(context)
+    }
+
     fun setSameWindowGuard(context: Context, enabled: Boolean) {
         getPrefs(context).edit { putBoolean(KEY_SAME_WINDOW_GUARD, enabled) }
         notifyChanged(context)
@@ -242,8 +292,29 @@ object HyperPortalPreferences {
     }
 
     fun setTriggerPosition(context: Context, position: String) {
-        val validPosition = if (position == POSITION_RIGHT) POSITION_RIGHT else POSITION_BOTTOM
+        val validPosition = when (position) {
+            POSITION_RIGHT, POSITION_TOP -> position
+            else -> POSITION_BOTTOM
+        }
         getPrefs(context).edit { putString(KEY_TRIGGER_POSITION, validPosition) }
+        notifyChanged(context)
+    }
+
+    fun setTransferDockIsland(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_TRANSFER_DOCK_ISLAND, enabled) }
+        notifyChanged(context)
+    }
+
+    @JvmStatic
+    fun normalizeIslandHoverDuration(duration: Int): Int {
+        val offset = duration.coerceIn(MIN_ISLAND_HOVER_DURATION, MAX_ISLAND_HOVER_DURATION) -
+            MIN_ISLAND_HOVER_DURATION
+        return MIN_ISLAND_HOVER_DURATION +
+            ((offset + ISLAND_HOVER_DURATION_STEP / 2) / ISLAND_HOVER_DURATION_STEP) * ISLAND_HOVER_DURATION_STEP
+    }
+
+    fun setIslandHoverDuration(context: Context, duration: Int) {
+        getPrefs(context).edit { putInt(KEY_ISLAND_HOVER_DURATION, normalizeIslandHoverDuration(duration)) }
         notifyChanged(context)
     }
 
@@ -393,14 +464,19 @@ object HyperPortalPreferences {
             val cfg = getConfig(context)
             val intent = Intent(ACTION_CONFIG_CHANGED)
             intent.putExtra(KEY_MASTER_SWITCH, cfg.masterSwitch)
+            intent.putExtra(KEY_DRAG_GLOW_ENABLED, cfg.dragGlowEnabled)
             intent.putExtra(KEY_LANDSCAPE_TRIGGER, cfg.landscapeTrigger)
             intent.putExtra(KEY_EDGE_SCROLL_MARGIN, cfg.edgeScrollMargin)
             intent.putExtra(KEY_LONG_PRESS_DURATION, cfg.longPressDuration)
             intent.putExtra(KEY_TOUCH_SLOP, cfg.touchSlop)
+            intent.putExtra(KEY_IMMEDIATE_DRAG_SHADOW, cfg.immediateDragShadow)
+            intent.putExtra(KEY_LONG_PRESS_HAPTIC, cfg.longPressHaptic)
             intent.putExtra(KEY_SAME_WINDOW_GUARD, cfg.sameWindowGuard)
             intent.putExtra(KEY_COLOROS_CONSUME_ANIM, cfg.colorosConsumeAnim)
             intent.putExtra(KEY_TRIGGER_THRESHOLD, cfg.triggerThreshold)
             intent.putExtra(KEY_TRIGGER_POSITION, cfg.triggerPosition)
+            intent.putExtra(KEY_ISLAND_HOVER_DURATION, cfg.islandHoverDuration)
+            intent.putExtra(KEY_TRANSFER_DOCK_ISLAND, cfg.transferDockIsland)
             intent.putExtra(KEY_TARGET_LIMIT, cfg.targetLimit)
             intent.putExtra(KEY_DEDUPLICATE_APP_TARGETS, cfg.deduplicateAppTargets)
             intent.putExtra(KEY_ENABLE_QR_SCAN, cfg.enableQrScan)

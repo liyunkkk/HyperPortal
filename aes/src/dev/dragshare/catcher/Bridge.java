@@ -37,6 +37,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.os.Trace;
@@ -136,6 +137,10 @@ public final class Bridge {
     private static volatile String sTriggerPosition = "bottom";
     private static volatile int sLongPressDurationMs = 800;
     private static volatile int sTouchSlopDp = 24;
+    private static volatile boolean sImmediateDragShadow = false;
+    private static volatile boolean sLongPressHaptic = false;
+    private static volatile boolean sLeftDragCircle = false;
+    private static volatile int sHapticFiredGeneration = -1;
     // Centre of the drag circle: the finger position at the moment the long
     // press completed. Re-baselined there (not at ACTION_DOWN) so a drift
     // during the hold cannot shrink the "drag out to start" distance.
@@ -143,6 +148,10 @@ public final class Bridge {
     private static volatile float sDragOriginY = -1f;
     private static volatile float sTriggerThreshold = 0.76f;
     private static volatile java.util.Set<String> sBlacklist = new java.util.HashSet<>();
+    private static volatile String sMyPackageName;
+    private static volatile boolean sPackageBlacklisted = false;
+    private static volatile boolean sCurrentGestureLandscape = false;
+    private static volatile boolean sStockTouchActiveForGesture = false;
     private static volatile long sLastConfigCheckTime = 0;
     private static volatile long sLastConfigFailTime = 0;
     private static volatile boolean sConfigReceiverRegistered = false;
@@ -157,6 +166,16 @@ public final class Bridge {
                 t.setDaemon(true);
                 return t;
             });
+    private static final java.util.concurrent.ExecutorService sStagingExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(() -> {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    r.run();
+                }, "HyperPortal-Stage");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final AtomicInteger sStagingSeq = new AtomicInteger();
 
     private static final BroadcastReceiver sConfigReceiver = new BroadcastReceiver() {
         @Override
@@ -173,6 +192,8 @@ public final class Bridge {
                     && config.containsKey("landscape_trigger")
                     && config.containsKey("long_press_duration")
                     && config.containsKey("touch_slop")
+                    && config.containsKey("immediate_drag_shadow")
+                    && config.containsKey("long_press_haptic")
                     && config.containsKey("gesture_blacklist");
             sLastConfigCheckTime = complete ? SystemClock.uptimeMillis() : 0;
             ensureConfig(context);
@@ -192,7 +213,7 @@ public final class Bridge {
         if (pos == null) {
             pos = intent.getStringExtra("trigger_position");
         }
-        boolean hasPosition = "right".equals(pos) || "bottom".equals(pos);
+        boolean hasPosition = "right".equals(pos) || "bottom".equals(pos) || "top".equals(pos);
         if (hasPosition) {
             if (!pos.equals(sTriggerPosition)) {
                 Log.i(TAG, "trigger position pushed: " + sTriggerPosition + " -> " + pos);
@@ -266,7 +287,9 @@ public final class Bridge {
                     // SystemUI serves a complete bundle of defaults even when its
                     // cache has never been populated. config_ready=false means
                     // "these are not the user's settings"; never apply them.
-                    if (sysUiConfig != null && sysUiConfig.getBoolean("config_ready", false)) {
+                    if (sysUiConfig != null && sysUiConfig.getBoolean("config_ready", false)
+                            && sysUiConfig.containsKey("immediate_drag_shadow")
+                            && sysUiConfig.containsKey("long_press_haptic")) {
                         res = sysUiConfig;
                         authoritative = true;
                     }
@@ -325,12 +348,22 @@ public final class Bridge {
         if (config.containsKey("landscape_trigger")) sLandscapeTrigger = config.getBoolean("landscape_trigger", false);
         if (config.containsKey("long_press_duration")) sLongPressDurationMs = config.getInt("long_press_duration", 800);
         if (config.containsKey("touch_slop")) sTouchSlopDp = config.getInt("touch_slop", 24);
+        if (config.containsKey("immediate_drag_shadow")) {
+            sImmediateDragShadow = config.getBoolean("immediate_drag_shadow", false);
+        }
+        if (config.containsKey("long_press_haptic")) {
+            sLongPressHaptic = config.getBoolean("long_press_haptic", false);
+        }
         int thresholdPct = config.getInt("trigger_threshold", -1);
         if (thresholdPct >= 50 && thresholdPct <= 95) sTriggerThreshold = thresholdPct / 100.0f;
         String pos = config.getString("trigger_position");
-        if ("right".equals(pos) || "bottom".equals(pos)) sTriggerPosition = pos;
+        if ("right".equals(pos) || "bottom".equals(pos) || "top".equals(pos)) sTriggerPosition = pos;
         java.util.ArrayList<String> list = config.getStringArrayList("gesture_blacklist");
-        if (list != null) sBlacklist = new java.util.HashSet<>(list);
+        if (list != null) {
+            sBlacklist = new java.util.HashSet<>(list);
+            String pkg = sMyPackageName;
+            sPackageBlacklisted = pkg != null && sBlacklist.contains(pkg);
+        }
         if (config.containsKey("drag_rules")) sRuleEngineEnabled = config.getBoolean("drag_rules", true);
     }
 
@@ -473,6 +506,77 @@ public final class Bridge {
     private static final Pattern WEB_CSS_URL_PATTERN = Pattern.compile("url\\((.*?)\\)");
     private static volatile int sWebAwaitingGeneration = -1;
     private static volatile WeakReference<View> sWebAwaitingViewRef;
+    private static final class AnchorSnapshot {
+        final int generation;
+        final WeakReference<View> primaryViewRef;
+        final WeakReference<View> decorViewRef;
+        final WeakReference<View> topRootRef;
+        final int windowCount;
+        final int anchorLeft;
+        final int anchorTop;
+        final int anchorWidth;
+        final int anchorHeight;
+        final float localX;
+        final float localY;
+        final String snapshotText;
+        final boolean hadSelection;
+        final int drawableIdentityHash;
+        final boolean isWebView;
+
+        AnchorSnapshot(
+                int generation,
+                View primaryView,
+                View decorView,
+                View topRoot,
+                int windowCount,
+                int anchorLeft,
+                int anchorTop,
+                int anchorWidth,
+                int anchorHeight,
+                float localX,
+                float localY,
+                String snapshotText,
+                boolean hadSelection,
+                int drawableIdentityHash,
+                boolean isWebView) {
+            this.generation = generation;
+            this.primaryViewRef = new WeakReference<>(primaryView);
+            this.decorViewRef = new WeakReference<>(decorView);
+            this.topRootRef = new WeakReference<>(topRoot);
+            this.windowCount = windowCount;
+            this.anchorLeft = anchorLeft;
+            this.anchorTop = anchorTop;
+            this.anchorWidth = anchorWidth;
+            this.anchorHeight = anchorHeight;
+            this.localX = localX;
+            this.localY = localY;
+            this.snapshotText = snapshotText;
+            this.hadSelection = hadSelection;
+            this.drawableIdentityHash = drawableIdentityHash;
+            this.isWebView = isWebView;
+        }
+    }
+
+    private static final Bundle VOICE_SKIP_BUNDLE = new Bundle();
+    private static volatile AnchorSnapshot sAnchorSnapshot;
+    private static volatile boolean sUseOverrideTouch = false;
+    private static volatile float sOverrideTouchX = 0f;
+    private static volatile float sOverrideTouchY = 0f;
+    private static final WeakHashMap<Class<?>, Boolean> sActivityCatcherAllowedCache = new WeakHashMap<>();
+    private static volatile int sLastPreExtractGen = -1;
+    private static volatile WeakReference<View> sLastPreExtractViewRef;
+    private static volatile int sLastGlobalSelectionWalkGen = -1;
+    private static volatile long sLastGlobalSelectionWalkAt = 0L;
+    private static Runnable sPendingSelectionCleanup120;
+    private static Runnable sPendingSelectionCleanup350;
+
+    private static final Runnable sAnchorCaptureRunnable = new Runnable() {
+        @Override
+        public void run() {
+            capturePreLongPressAnchor();
+        }
+    };
+
     private static final Runnable sWebPrefetchRunnable = new Runnable() {
         @Override
         public void run() {
@@ -513,6 +617,10 @@ public final class Bridge {
             Context appContext = application != null ? application : context;
             rememberContext(appContext);
             ensureConfig(appContext);
+            final String pkg = sMyPackageName;
+            if (pkg != null && sRuleEngineEnabled && !pkg.equals(sRuleTablePkg)) {
+                sConfigExecutor.execute(() -> ensureRuleTableForPackage(pkg));
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -544,6 +652,7 @@ public final class Bridge {
             if (event == null) return;
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                sCurrentGestureLandscape = isLandscape(appContext);
                 sMainHandler.removeCallbacks(sDeferredConfigRefresh);
                 // Normally warmUp() has already bootstrapped the cache. Retry
                 // only a missing config here; an expired cache is refreshed
@@ -553,7 +662,10 @@ public final class Bridge {
                 sMainHandler.removeCallbacks(sDeferredConfigRefresh);
                 sMainHandler.postDelayed(sDeferredConfigRefresh, 1000);
             }
-            if (!sMasterSwitch || isBlacklisted(appContext) || (!sLandscapeTrigger && isLandscape(appContext))) {
+            if (!sMasterSwitch || sPackageBlacklisted || (!sLandscapeTrigger && sCurrentGestureLandscape)) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    sStockTouchActiveForGesture = false;
+                }
                 cancelPendingLongPress();
                 return;
             }
@@ -565,8 +677,11 @@ public final class Bridge {
                 float rawY = event.getRawY();
                 if (action == MotionEvent.ACTION_DOWN) {
                     sGestureState.set(STATE_IDLE);
+                    sMainHandler.removeCallbacks(sAnchorCaptureRunnable);
                     sMainHandler.removeCallbacks(sCustomLongPressRunnable);
                     sMainHandler.removeCallbacks(sWebPrefetchRunnable);
+                    sAnchorSnapshot = null;
+                    sStockTouchActiveForGesture = true;
                     if (view != null) {
                         sLastTouchView = view;
                     }
@@ -580,6 +695,8 @@ public final class Bridge {
                     sLastTouchAt = SystemClock.uptimeMillis();
                     sDownAt = sLastTouchAt;
                     sMovedSinceDown = false;
+                    sLeftDragCircle = false;
+                    sHapticFiredGeneration = -1;
                     sScrollTouchSlopPx = appContext != null
                             ? ViewConfiguration.get(appContext).getScaledTouchSlop() : 8;
                     sLongPressGate.reset(rawX, rawY, sScrollTouchSlopPx);
@@ -599,6 +716,10 @@ public final class Bridge {
                     sDragStartedGeneration = -1;
                     sWebAwaitingGeneration = -1;
                     sWebAwaitingViewRef = null;
+                    // Stage 1: light pre-long-press anchor capture before any stock menu or selection fires.
+                    int anchorDelay = CaptureTiming.computeAnchorDelayMs(
+                            ViewConfiguration.getLongPressTimeout(), getLongPressDuration());
+                    sMainHandler.postDelayed(sAnchorCaptureRunnable, anchorDelay);
                     // No view-tree/reflection work before the configured long
                     // press threshold. Even a 150ms head-start stalled slow
                     // scroll starts on deep React Native trees (Discord).
@@ -697,19 +818,481 @@ public final class Bridge {
         }
     }
 
+    /**
+     * Fast path for Interceptor.dispatchTouchEvent (B8): skips stock MotionEvent.obtain() +
+     * handler queue once a scroll cancels the gesture, drag has started, or this app/orientation is disabled.
+     */
+    public static boolean shouldSkipStockTouch(MotionEvent event, View view, Activity activity) {
+        if (event == null) {
+            return false;
+        }
+        if (!sMasterSwitch || sPackageBlacklisted || (!sLandscapeTrigger && sCurrentGestureLandscape)) {
+            return true;
+        }
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (!sStockTouchActiveForGesture) {
+                return true;
+            }
+            sStockTouchActiveForGesture = false;
+            return false;
+        }
+        if (!sStockTouchActiveForGesture || !sGestureActive || sLongPressGate.isCancelled()) {
+            return true;
+        }
+        return sGestureState.get() == STATE_DRAGGING
+                || sActiveDragView != null
+                || sPendingPayload != null
+                || sTriggeredGeneration == sGestureGeneration;
+    }
+
     private static void cancelPendingLongPress() {
         sLongPressGate.cancel();
         sPendingGeneration = -1;
         sWebAwaitingGeneration = -1;
         sWebAwaitingViewRef = null;
+        sAnchorSnapshot = null;
+        sMainHandler.removeCallbacks(sAnchorCaptureRunnable);
         sMainHandler.removeCallbacks(sCustomLongPressRunnable);
         sMainHandler.removeCallbacks(sWebPrefetchRunnable);
+        if (sPendingSelectionCleanup120 != null) {
+            sMainHandler.removeCallbacks(sPendingSelectionCleanup120);
+        }
+        if (sPendingSelectionCleanup350 != null) {
+            sMainHandler.removeCallbacks(sPendingSelectionCleanup350);
+        }
+    }
+
+    private static void capturePreLongPressAnchor() {
+        Trace.beginSection("HyperPortal.anchorCapture");
+        try {
+            if (!sGestureActive || sLongPressGate.isCancelled()
+                    || sGestureState.get() != STATE_IDLE || sPendingPayload != null
+                    || sTriggeredGeneration == sGestureGeneration
+                    || sDragStartedGeneration == sGestureGeneration) {
+                return;
+            }
+            Activity act = sLastActivity;
+            View decor = (act != null && act.getWindow() != null) ? act.getWindow().getDecorView() : null;
+            if (decor == null && sLastTouchView != null) {
+                decor = sLastTouchView.getRootView();
+            }
+            List<View> globals = getGlobalRootViews();
+            View topRoot = globals.isEmpty() ? decor : globals.get(globals.size() - 1);
+            View hitRoot = decor != null ? decor : topRoot;
+            if (hitRoot == null) {
+                return;
+            }
+            View primary = resolveTouchChainFast(hitRoot, sDownRawX, sDownRawY);
+            if (primary == null) {
+                primary = hitRoot;
+            }
+            int[] loc = screenLoc(primary);
+            int left = loc[0];
+            int top = loc[1];
+            int w = primary.getWidth();
+            int h = primary.getHeight();
+            float localX = w > 0 ? Math.max(0f, Math.min(w - 1, sDownRawX - left)) : 0f;
+            float localY = h > 0 ? Math.max(0f, Math.min(h - 1, sDownRawY - top)) : 0f;
+
+            String snapText = null;
+            boolean hadSel = false;
+            int drawableId = 0;
+            if (primary instanceof TextView && !(primary instanceof EditText)) {
+                TextView tv = (TextView) primary;
+                CharSequence rawText = tv.getText();
+                if (!TextUtils.isEmpty(rawText) && isMeaningfulUserText(rawText)) {
+                    snapText = rawText.toString();
+                }
+                try {
+                    hadSel = tv.hasSelection();
+                } catch (Throwable ignored) {
+                }
+            } else if (primary instanceof ImageView) {
+                Drawable d = ((ImageView) primary).getDrawable();
+                if (d != null) {
+                    drawableId = System.identityHashCode(d);
+                }
+            }
+            boolean isWeb = isWebViewLike(primary) || resolveWebViewTarget(primary) != null;
+            if (isWeb) {
+                // Stage 1 WebView prefetch runs JS hit-test ONLY (image download deferred until Stage 2).
+                prefetchWebView(primary, sDownRawX, sDownRawY, false);
+            }
+            sAnchorSnapshot = new AnchorSnapshot(
+                    sGestureGeneration, primary, decor, topRoot, globals.size(),
+                    left, top, w, h, localX, localY, snapText, hadSel, drawableId, isWeb);
+            Log.d(TAG, "anchor captured view=" + primary.getClass().getSimpleName()
+                    + " local=(" + (int) localX + "," + (int) localY + ")"
+                    + " win=" + globals.size() + " web=" + isWeb);
+        } catch (Throwable throwable) {
+            Log.d(TAG, "capturePreLongPressAnchor failed: " + throwable);
+        } finally {
+            Trace.endSection();
+        }
+    }
+
+    private static boolean hasReadyWebSnapshot(View primaryView) {
+        View target = resolveWebViewTarget(primaryView);
+        if (target == null) return false;
+        WebCache wc = sWebCache.get(target);
+        return wc != null && wc.generation == sGestureGeneration && wc.ready
+                && (!TextUtils.isEmpty(wc.text) || wc.bitmap != null || !TextUtils.isEmpty(wc.src));
+    }
+
+    private static Bundle buildSnapshotBundle(AnchorSnapshot snap, View primaryView) {
+        if (snap == null) return null;
+        if (!TextUtils.isEmpty(snap.snapshotText) && isMeaningfulUserText(snap.snapshotText)) {
+            Bundle b = new Bundle();
+            b.putString("viewContent", snap.snapshotText);
+            b.putInt("catchType", 1);
+            return b;
+        }
+        if (snap.isWebView && primaryView != null) {
+            Bundle web = webViewBundle(primaryView);
+            if (isBundleMeaningful(web)) {
+                return web;
+            }
+        }
+        return null;
+    }
+
+    private static Bundle extractLiveAtPoint(View root, float rawX, float rawY, View[] outTarget) {
+        if (root == null) {
+            return null;
+        }
+        View touchTarget = resolveTouchChainFast(root, rawX, rawY);
+        if (touchTarget == null) {
+            touchTarget = root;
+        }
+        outTarget[0] = touchTarget;
+        if (isVoiceRecordControl(touchTarget)) {
+            return VOICE_SKIP_BUNDLE;
+        }
+        Bundle content = preExtract(touchTarget, 3, false);
+        if (content == null || !isBundleMeaningful(content)) {
+            View nonComposeTarget = findDeepTouchView(root, rawX, rawY, true /* skipCompose */);
+            Log.i(TAG, "extractLive pass-through: "
+                    + (nonComposeTarget == null ? "null" : nonComposeTarget.getClass().getName()));
+            if (nonComposeTarget != null && nonComposeTarget != touchTarget) {
+                touchTarget = nonComposeTarget;
+                outTarget[0] = touchTarget;
+                if (isVoiceRecordControl(touchTarget)) {
+                    return VOICE_SKIP_BUNDLE;
+                }
+                content = preExtract(touchTarget, 3, false);
+            }
+        }
+        if ((content == null || !isBundleMeaningful(content)) && isWeChat(root)) {
+            View wechatMsgView = findWeChatViewUnderTouch(root, rawX, rawY);
+            if (wechatMsgView != null) {
+                Log.i(TAG, "extractLive hit WeChat message view: " + wechatMsgView.getClass().getName());
+                touchTarget = wechatMsgView;
+                outTarget[0] = touchTarget;
+                if (isVoiceRecordControl(touchTarget)) {
+                    return VOICE_SKIP_BUNDLE;
+                }
+                content = preExtract(touchTarget, 3, false);
+            }
+        }
+        return content;
+    }
+
+    private static Bundle extractWithAnchorAndDrift(
+            View root, float rawX, float rawY, View[] outTarget) {
+        AnchorSnapshot snap = sAnchorSnapshot;
+        if (snap == null || snap.generation != sGestureGeneration) {
+            return extractLiveAtPoint(root, rawX, rawY, outTarget);
+        }
+        View primary = snap.primaryViewRef.get();
+        if (primary == null) {
+            return extractLiveAtPoint(root, rawX, rawY, outTarget);
+        }
+
+        List<View> nowGlobals = getGlobalRootViews();
+        View nowTop = nowGlobals.isEmpty() ? root : nowGlobals.get(nowGlobals.size() - 1);
+        View expectedTop = snap.topRootRef.get();
+        boolean windowChanged = (expectedTop != null && nowTop != expectedTop)
+                || (snap.windowCount > 0 && nowGlobals.size() != snap.windowCount);
+
+        View hitRoot = nowTop != null ? nowTop : root;
+        View liveHit = hitRoot != null ? resolveTouchChainFast(hitRoot, rawX, rawY) : null;
+        boolean hitReplaced = liveHit != null && liveHit != primary
+                && !isAncestorOf(primary, liveHit) && !isAncestorOf(liveHit, primary);
+
+        boolean anchorUsable = false;
+        boolean viewDrifted = false;
+        int nowLeft = snap.anchorLeft;
+        int nowTopY = snap.anchorTop;
+        try {
+            if (primary.isAttachedToWindow() && primary.isShown()
+                    && primary.getWidth() > 0 && primary.getHeight() > 0) {
+                int[] loc = screenLoc(primary);
+                nowLeft = loc[0];
+                nowTopY = loc[1];
+                anchorUsable = nowLeft + primary.getWidth() > 0 && nowTopY + primary.getHeight() > 0;
+                viewDrifted = CaptureTiming.hasViewDrifted(
+                        snap.anchorLeft, snap.anchorTop, nowLeft, nowTopY, 8);
+            }
+        } catch (Throwable ignored) {
+            anchorUsable = false;
+        }
+
+        boolean anchorContentMutated = false;
+        if (primary instanceof TextView && !(primary instanceof EditText)) {
+            if (!TextUtils.isEmpty(snap.snapshotText)) {
+                CharSequence curCs = ((TextView) primary).getText();
+                String curStr = curCs == null ? "" : curCs.toString();
+                if (!snap.snapshotText.equals(curStr)) {
+                    anchorContentMutated = true;
+                }
+            }
+        } else if (primary instanceof ImageView && snap.drawableIdentityHash != 0) {
+            if (((ImageView) primary).getDrawable() == null) {
+                anchorContentMutated = true;
+            }
+        } else if (snap.isWebView && (windowChanged || hitReplaced) && hasReadyWebSnapshot(primary)) {
+            anchorContentMutated = true;
+        }
+
+        boolean hasSnapshotValue = !TextUtils.isEmpty(snap.snapshotText)
+                || (snap.isWebView && hasReadyWebSnapshot(primary));
+        CaptureTiming.AnchorMode mode = CaptureTiming.decideAnchorMode(
+                true, windowChanged, hitReplaced, viewDrifted,
+                anchorUsable, anchorContentMutated, hasSnapshotValue);
+
+        if (mode == CaptureTiming.AnchorMode.USE_LIVE) {
+            return extractLiveAtPoint(root, rawX, rawY, outTarget);
+        }
+
+        Log.i(TAG, "anchor anomaly mode=" + mode
+                + " winChanged=" + windowChanged
+                + " hitReplaced=" + hitReplaced
+                + " viewDrifted=" + viewDrifted
+                + " mutated=" + anchorContentMutated
+                + " primary=" + primary.getClass().getSimpleName());
+
+        if (mode == CaptureTiming.AnchorMode.USE_SNAPSHOT_VALUE) {
+            outTarget[0] = primary;
+            Bundle snapBundle = buildSnapshotBundle(snap, primary);
+            if (isBundleMeaningful(snapBundle)) {
+                return snapBundle;
+            }
+            if (sWebAwaitingGeneration == sGestureGeneration) {
+                return null;
+            }
+            return anchorUsable
+                    ? extractRedirectedAnchor(primary, nowLeft, nowTopY, snap, outTarget)
+                    : extractLiveAtPoint(root, rawX, rawY, outTarget);
+        }
+
+        Bundle redirected = extractRedirectedAnchor(primary, nowLeft, nowTopY, snap, outTarget);
+        if (redirected == VOICE_SKIP_BUNDLE || isBundleMeaningful(redirected)) {
+            return redirected;
+        }
+        if (hasSnapshotValue) {
+            outTarget[0] = primary;
+            return buildSnapshotBundle(snap, primary);
+        }
+        if (sWebAwaitingGeneration == sGestureGeneration) {
+            return null;
+        }
+        return extractLiveAtPoint(root, rawX, rawY, outTarget);
+    }
+
+    private static Bundle extractRedirectedAnchor(
+            View primary, int nowLeft, int nowTopY, AnchorSnapshot snap, View[] outTarget) {
+        outTarget[0] = primary;
+        if (isVoiceRecordControl(primary)) {
+            return VOICE_SKIP_BUNDLE;
+        }
+        float redirectX = nowLeft + snap.localX;
+        float redirectY = nowTopY + snap.localY;
+        sUseOverrideTouch = true;
+        sOverrideTouchX = redirectX;
+        sOverrideTouchY = redirectY;
+        sOverrideRuleSeed = primary;
+        resetRuleHit();
+        try {
+            return preExtract(primary, 3, false);
+        } finally {
+            sUseOverrideTouch = false;
+            sOverrideRuleSeed = null;
+            resetRuleHit();
+        }
+    }
+
+    private static boolean isActivityCatcherAllowed(Activity activity) {
+        if (activity == null) {
+            return true;
+        }
+        Class<?> cls = activity.getClass();
+        synchronized (sActivityCatcherAllowedCache) {
+            Boolean cached = sActivityCatcherAllowedCache.get(cls);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        boolean allowed = true;
+        try {
+            android.content.ComponentName cn = activity.getComponentName();
+            PackageManager pm = activity.getPackageManager();
+            if (cn != null && pm != null) {
+                android.content.pm.ActivityInfo info =
+                        pm.getActivityInfo(cn, PackageManager.GET_META_DATA);
+                if (info != null && info.metaData != null
+                        && info.metaData.containsKey("allow_content_catcher")) {
+                    allowed = info.metaData.getBoolean("allow_content_catcher", true);
+                }
+            }
+        } catch (Throwable ignored) {
+            allowed = true;
+        }
+        synchronized (sActivityCatcherAllowedCache) {
+            sActivityCatcherAllowedCache.put(cls, allowed);
+        }
+        return allowed;
+    }
+
+    private static void performRecognitionHaptic(View view) {
+        if (!sLongPressHaptic || sHapticFiredGeneration == sGestureGeneration) {
+            return;
+        }
+        sHapticFiredGeneration = sGestureGeneration;
+        try {
+            View host = null;
+            if (view != null && view.isAttachedToWindow()) {
+                host = view;
+            } else if (view != null) {
+                View root = view.getRootView();
+                if (root != null && root.isAttachedToWindow()) {
+                    host = root;
+                }
+            }
+            if (host == null) {
+                View fallback = sLastTouchView;
+                if (fallback != null && fallback.isAttachedToWindow()) {
+                    host = fallback;
+                } else if (fallback != null) {
+                    View root = fallback.getRootView();
+                    if (root != null && root.isAttachedToWindow()) {
+                        host = root;
+                    }
+                }
+            }
+            if (host != null) {
+                host.performHapticFeedback(
+                        HapticFeedbackConstants.CLOCK_TICK,
+                        HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void onRecognitionSucceeded(View target, Bundle payload, Object content) {
+        performRecognitionHaptic(target);
+        sDragOriginX = getTouchRawX();
+        sDragOriginY = getTouchRawY();
+        if (CaptureTiming.shouldStartDragImmediately(sImmediateDragShadow, sMovedSinceDown)) {
+            sPendingPayload = null;
+            sPendingContent = null;
+            sGestureState.set(STATE_DRAGGING);
+            forwardToPortal(payload, content, true);
+        } else {
+            sPendingPayload = payload;
+            sPendingContent = content;
+            sPendingGeneration = sGestureGeneration;
+            sGestureState.set(STATE_IDLE);
+            forwardToPortal(payload, content, false);
+        }
+    }
+
+    /**
+     * Unified AES long-press handler replacing Interceptor.l's tree-walk + ViewContentFetcher loop (B3).
+     * Runs once with Stage-1 anchor & drift recovery and respects sLongPressDurationMs.
+     */
+    public static boolean handleAesLongPress(
+            PointF first, PointF second, View view, Activity activity) {
+        try {
+            if (!recordTouch(first, second, view)) {
+                return false;
+            }
+            if (!isActivityCatcherAllowed(activity)) {
+                sMainHandler.removeCallbacks(sCustomLongPressRunnable);
+                sGestureState.set(STATE_PROCESSED);
+                return false;
+            }
+            if (!sGestureState.compareAndSet(STATE_IDLE, STATE_TRIGGERED)) {
+                return false;
+            }
+            sPendingGeneration = -1;
+            long startedAt = SystemClock.uptimeMillis();
+            View root = (activity != null && activity.getWindow() != null)
+                    ? activity.getWindow().getDecorView() : null;
+            if (root == null && view != null) {
+                root = view.getRootView();
+            }
+            if (root == null) {
+                root = sLastTouchView != null ? sLastTouchView.getRootView() : null;
+            }
+            if (root == null) {
+                sGestureState.set(STATE_PROCESSED);
+                return false;
+            }
+            float rawX = (first != null && first.x > 0f) ? first.x : sDownRawX;
+            float rawY = (first != null && first.y > 0f) ? first.y : sDownRawY;
+            View[] outTarget = new View[1];
+            Bundle content = extractWithAnchorAndDrift(root, rawX, rawY, outTarget);
+            View touchTarget = outTarget[0] != null ? outTarget[0] : (view != null ? view : root);
+            if (content == VOICE_SKIP_BUNDLE) {
+                sMainHandler.removeCallbacks(sCustomLongPressRunnable);
+                sGestureState.set(STATE_PROCESSED);
+                Log.i(TAG, "aesLongPress: skip voice record control");
+                return false;
+            }
+            if (content == null || !isBundleMeaningful(content)) {
+                sMainHandler.removeCallbacks(sCustomLongPressRunnable);
+                if (sWebAwaitingGeneration == sGestureGeneration) {
+                    Log.i(TAG, "aesLongPress: awaiting async webview extraction took="
+                            + (SystemClock.uptimeMillis() - startedAt) + "ms");
+                    sGestureState.set(STATE_IDLE);
+                    return true;
+                }
+                Log.i(TAG, "aesLongPress: no real content found took="
+                        + (SystemClock.uptimeMillis() - startedAt) + "ms");
+                sGestureState.set(STATE_PROCESSED);
+                return false;
+            }
+
+            sMainHandler.removeCallbacks(sCustomLongPressRunnable);
+            sTriggeredGeneration = sGestureGeneration;
+            if (sUseOverrideTouch || TextUtils.isEmpty(content.getString("coordinate"))) {
+                content.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
+            }
+            sLastTouchAt = SystemClock.uptimeMillis();
+            if (touchTarget.isAttachedToWindow()) {
+                sLastTouchView = touchTarget;
+            }
+            Log.i(TAG, "aesLongPress hit type=" + content.getInt("catchType", 0)
+                    + " text=" + content.getString("viewContent")
+                    + " bitmap=" + describeBitmap(content)
+                    + " took=" + (SystemClock.uptimeMillis() - startedAt) + "ms");
+            dismissTextSelectionUi(touchTarget);
+            onRecognitionSucceeded(touchTarget, content, null);
+            return true;
+        } catch (Throwable throwable) {
+            Log.w(TAG, "handleAesLongPress failed", throwable);
+            sGestureState.set(STATE_PROCESSED);
+            return false;
+        }
     }
 
     private static void onCustomLongPressTriggered() {
         try {
-            Context ctx = currentContext();
-            if (!sMasterSwitch || isBlacklisted(ctx) || (!sLandscapeTrigger && isLandscape(ctx))) {
+            if (!sMasterSwitch || sPackageBlacklisted || (!sLandscapeTrigger && sCurrentGestureLandscape)) {
                 return;
             }
             if (!sGestureActive || sLongPressGate.isCancelled()
@@ -724,7 +1307,7 @@ public final class Bridge {
             }
             sPendingGeneration = -1;
             long startedAt = SystemClock.uptimeMillis();
-            View root = sLastTouchView;
+            View root = sLastTouchView != null ? sLastTouchView.getRootView() : null;
             Activity act = sLastActivity;
             if (root == null && act != null && act.getWindow() != null) {
                 root = act.getWindow().getDecorView();
@@ -736,36 +1319,13 @@ public final class Bridge {
             Log.i(TAG, "customLongPress fallback triggered at " + sDownRawX + "," + sDownRawY
                     + " after " + (startedAt - sDownAt) + "ms");
 
-            View touchTarget = findDeepTouchView(root, sDownRawX, sDownRawY);
-            if (touchTarget == null) {
-                touchTarget = root;
-            }
-            // "按住 说话" starts WeChat's voice recorder on touch-down. A
-            // portal long-press here would cancel the recorder and send the
-            // voice clip as soon as the finger moves, so leave the control
-            // entirely to WeChat.
-            if (isVoiceRecordControl(touchTarget)) {
+            View[] outTarget = new View[1];
+            Bundle content = extractWithAnchorAndDrift(root, sDownRawX, sDownRawY, outTarget);
+            View touchTarget = outTarget[0] != null ? outTarget[0] : root;
+            if (content == VOICE_SKIP_BUNDLE) {
                 Log.i(TAG, "customLongPress: skip voice record control");
                 sGestureState.set(STATE_PROCESSED);
                 return;
-            }
-
-            Bundle content = preExtract(touchTarget, 3, false);
-            if (content == null || !isBundleMeaningful(content)) {
-                View nonComposeTarget = findDeepTouchView(root, sDownRawX, sDownRawY, true /* skipCompose */);
-                Log.i(TAG, "customLongPress pass-through: " + (nonComposeTarget == null ? "null" : nonComposeTarget.getClass().getName()));
-                if (nonComposeTarget != null && nonComposeTarget != touchTarget) {
-                    touchTarget = nonComposeTarget;
-                    content = preExtract(touchTarget, 3, false);
-                }
-            }
-            if ((content == null || !isBundleMeaningful(content)) && isWeChat(root)) {
-                View wechatMsgView = findWeChatViewUnderTouch(root, sDownRawX, sDownRawY);
-                if (wechatMsgView != null) {
-                    Log.i(TAG, "customLongPress hit WeChat message view: " + wechatMsgView.getClass().getName());
-                    touchTarget = wechatMsgView;
-                    content = preExtract(touchTarget, 3, false);
-                }
             }
 
             // USER EXPLICIT CONSTRAINT: "不要全量兜底截屏"
@@ -798,34 +1358,18 @@ public final class Bridge {
             // leaves its two green handle popups behind even if the drag never
             // reaches startSystemDrag().
             dismissTextSelectionUi(touchTarget);
-            if (sMovedSinceDown) {
-                sGestureState.set(STATE_DRAGGING);
-                forwardToPortal(content, null, true);
-            } else {
-                // Long press completed here: this is the centre of the drag
-                // circle the user has to pull out of.
-                sDragOriginX = getTouchRawX();
-                sDragOriginY = getTouchRawY();
-                sPendingPayload = content;
-                sPendingContent = null;
-                sGestureState.set(STATE_IDLE);
-                // Preview only: do not stage the image or start a system drag
-                // until the finger actually moves. Staging here used to create
-                // a second MediaStore copy for every stationary long-press.
-                forwardToPortal(content, null, false);
-            }
+            onRecognitionSucceeded(touchTarget, content, null);
         } catch (Throwable throwable) {
             Log.w(TAG, "onCustomLongPressTriggered failed", throwable);
             sGestureState.set(STATE_PROCESSED);
         }
     }
 
-    /** Called at the beginning of Interceptor.l(PointF, PointF, View). */
+    /** Validates AES long-press eligibility before extracting content. */
     public static boolean recordTouch(PointF first, PointF second, View view) {
         try {
-            Context ctx = currentContext();
             if (!sGestureActive || sLongPressGate.isCancelled() || !sMasterSwitch
-                    || isBlacklisted(ctx) || (!sLandscapeTrigger && isLandscape(ctx))) {
+                    || sPackageBlacklisted || (!sLandscapeTrigger && sCurrentGestureLandscape)) {
                 return false;
             }
             // Native AES may find no content after an app changes selection
@@ -850,7 +1394,9 @@ public final class Bridge {
                 return false;
             }
             sLastTouchPoint = first;
-            sLastTouchView = view;
+            if (view != null) {
+                sLastTouchView = view;
+            }
             sLastTouchAt = SystemClock.uptimeMillis();
             Log.i(TAG, "longPress first=" + first + " second=" + second
                     + " view=" + (sLastTouchView == null ? "null" : sLastTouchView.getClass().getName()));
@@ -1120,38 +1666,10 @@ public final class Bridge {
             return null;
         }
         // Prefer the actual hit-tested view so native toolbars/overlays sitting
-        // above a WebView are respected first.
+        // above a WebView are respected first; avoid a second full-tree walk on miss.
         View deep = findDeepTouchView(root, rawX, rawY);
         if (deep != null) {
-            View resolved = resolveWebViewTarget(deep);
-            if (resolved != null) {
-                return resolved;
-            }
-        }
-        return findWebViewInTree(root, rawX, rawY);
-    }
-
-    private static View findWebViewInTree(View root, float rawX, float rawY) {
-        if (root == null || root.getVisibility() != View.VISIBLE) {
-            return null;
-        }
-        int[] location = new int[2];
-        root.getLocationOnScreen(location);
-        if (rawX < location[0] || rawX > location[0] + root.getWidth()
-                || rawY < location[1] || rawY > location[1] + root.getHeight()) {
-            return null;
-        }
-        if (isWebViewLike(root)) {
-            return root;
-        }
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i = group.getChildCount() - 1; i >= 0; i--) {
-                View found = findWebViewInTree(group.getChildAt(i), rawX, rawY);
-                if (found != null) {
-                    return found;
-                }
-            }
+            return resolveWebViewTarget(deep);
         }
         return null;
     }
@@ -1161,6 +1679,10 @@ public final class Bridge {
      * processView(View, MotionEvent, int, float, BiConsumer) port.
      */
     private static void prefetchWebView(View rawView, float rawX, float rawY) {
+        prefetchWebView(rawView, rawX, rawY, true);
+    }
+
+    private static void prefetchWebView(View rawView, float rawX, float rawY, boolean allowImageDownload) {
         try {
             final View webView = resolveWebViewTarget(rawView);
             if (webView == null) {
@@ -1170,9 +1692,21 @@ public final class Bridge {
             int generation = sGestureGeneration;
             WebCache previous = sWebCache.get(webView);
             if (previous != null && previous.generation == generation
-                    && (previous.inFlight || previous.ready)
                     && Math.hypot(rawX - previous.rawX, rawY - previous.rawY) < 24f) {
-                return;
+                if (previous.inFlight) {
+                    return;
+                }
+                if (previous.ready) {
+                    if (allowImageDownload && previous.imagePendingDownload
+                            && (previous.bitmap == null || previous.bitmap.isRecycled())
+                            && !TextUtils.isEmpty(previous.src)) {
+                        previous.imagePendingDownload = false;
+                        previous.inFlight = true;
+                        previous.ready = false;
+                        startFetchWebImage(webView, previous, previous.src);
+                    }
+                    return;
+                }
             }
             float density = webView.getResources().getDisplayMetrics().density;
             if (density <= 0f) {
@@ -1253,7 +1787,7 @@ public final class Bridge {
                 ((WebView) webView).evaluateJavascript(js, new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String value) {
-                        handleWebResult(webView, cache, value, cssX, cssY);
+                        handleWebResult(webView, cache, value, cssX, cssY, allowImageDownload);
                     }
                 });
             } else {
@@ -1268,7 +1802,7 @@ public final class Bridge {
                                         && args != null && args.length > 0) {
                                     handleWebResult(webView, cache,
                                             args[0] == null ? null : String.valueOf(args[0]),
-                                            cssX, cssY);
+                                            cssX, cssY, allowImageDownload);
                                 }
                                 return null;
                             });
@@ -1326,7 +1860,8 @@ public final class Bridge {
      * ColorOS OplusWebViewDragProcessor.handleCallback(View, BiConsumer, String, float, float) port.
      */
     private static void handleWebResult(final View webView, final WebCache cache,
-                                        String value, float cssX, float cssY) {
+                                        String value, float cssX, float cssY,
+                                        boolean allowImageDownload) {
         try {
             if (value == null || value.isEmpty() || "null".equals(value)) {
                 cache.inFlight = false;
@@ -1396,6 +1931,16 @@ public final class Bridge {
                 cache.src = imgSrc;
                 cache.text = null;
                 cache.timestamp = SystemClock.uptimeMillis();
+                if (!allowImageDownload) {
+                    cache.imagePendingDownload = true;
+                    cache.inFlight = false;
+                    cache.ready = true;
+                    Log.i(TAG, "webview pre-anchor imgSrc cached (download deferred): " + imgSrc);
+                    return;
+                }
+                cache.imagePendingDownload = false;
+                cache.inFlight = true;
+                cache.ready = false;
                 Log.i(TAG, "webview hit imgSrc=" + imgSrc
                         + " rect=" + cache.rectW + "x" + cache.rectH);
                 startFetchWebImage(webView, cache, imgSrc);
@@ -1639,19 +2184,8 @@ public final class Bridge {
             }
             dismissTextSelectionUi(webView);
             Log.i(TAG, "async webview ready -> delivering catchType=" + bundle.getInt("catchType", 0)
-                    + " moved=" + sMovedSinceDown);
-            if (sMovedSinceDown) {
-                sGestureState.set(STATE_DRAGGING);
-                forwardToPortal(bundle, null, true);
-            } else {
-                sDragOriginX = getTouchRawX();
-                sDragOriginY = getTouchRawY();
-                sPendingPayload = bundle;
-                sPendingContent = null;
-                sPendingGeneration = sGestureGeneration;
-                sGestureState.set(STATE_IDLE);
-                forwardToPortal(bundle, null, false);
-            }
+                    + " moved=" + sMovedSinceDown + " immediate=" + sImmediateDragShadow);
+            onRecognitionSucceeded(webView, bundle, null);
         } catch (Throwable throwable) {
             Log.w(TAG, "onWebCacheReady failed", throwable);
         }
@@ -1696,7 +2230,19 @@ public final class Bridge {
         if (cache == null || (cache.generation != sGestureGeneration && now - cache.timestamp > 1500)) {
             sWebAwaitingGeneration = sGestureGeneration;
             sWebAwaitingViewRef = new WeakReference<>(target);
-            prefetchWebView(target, rawX, rawY);
+            prefetchWebView(target, rawX, rawY, true);
+            return null;
+        }
+        if (cache.generation == sGestureGeneration && cache.imagePendingDownload
+                && (cache.bitmap == null || cache.bitmap.isRecycled())
+                && !TextUtils.isEmpty(cache.src)) {
+            cache.imagePendingDownload = false;
+            cache.inFlight = true;
+            cache.ready = false;
+            sWebAwaitingGeneration = sGestureGeneration;
+            sWebAwaitingViewRef = new WeakReference<>(target);
+            Log.i(TAG, "webViewBundle: starting deferred image download src=" + cache.src);
+            startFetchWebImage(target, cache, cache.src);
             return null;
         }
         if (cache.inFlight && !cache.ready) {
@@ -1731,6 +2277,7 @@ public final class Bridge {
         int generation;
         boolean inFlight;
         boolean ready;
+        boolean imagePendingDownload;
         String text;
         String src;
         Bitmap bitmap;
@@ -1852,6 +2399,8 @@ public final class Bridge {
             if (!isTouchInsideView(view)) {
                 return null;
             }
+            sLastPreExtractGen = sGestureGeneration;
+            sLastPreExtractViewRef = new WeakReference<>(view);
             // A tagged file item is cheap to detect and should keep working even
             // when the host class name does not say "File"/"Image".
             if (isFileValue(view.getTag())) {
@@ -1879,7 +2428,9 @@ public final class Bridge {
             }
             Bundle result = extractContentColorOS(view, flags);
             if (result != null && isBundleMeaningful(result)) {
-                attachAnimatedSource(view, result);
+                if (needsAnimatedProbe(view, result)) {
+                    attachAnimatedSource(view, result);
+                }
                 Log.d(TAG, "preExtract hit type=" + result.getInt("catchType", 0)
                         + " view=" + view.getClass().getName());
                 return result;
@@ -2134,29 +2685,36 @@ public final class Bridge {
         }
     }
 
-    private static String findRemoteUrlInObject(Object object, int depth,
-                                                java.util.Set<Object> seen) {
-        if (object == null || depth > 6 || seen.contains(object)) {
-            return null;
+    private static final class RemoteUrlPlan {
+        final Field[] fields;
+
+        RemoteUrlPlan(Field[] fields) {
+            this.fields = fields;
         }
-        if (object instanceof Uri) {
-            String value = object.toString();
-            return isRemoteHttpUrl(value) ? value : null;
+    }
+
+    private static final class FileCandidatePlan {
+        final Field[] namedFields;
+        final Field[] typedFields;
+        final Method[] typedMethods;
+
+        FileCandidatePlan(Field[] namedFields, Field[] typedFields, Method[] typedMethods) {
+            this.namedFields = namedFields;
+            this.typedFields = typedFields;
+            this.typedMethods = typedMethods;
         }
-        if (object instanceof String) {
-            String value = (String) object;
-            return isRemoteHttpUrl(value) ? value : null;
+    }
+
+    private static final WeakHashMap<Class<?>, RemoteUrlPlan> sRemoteUrlPlanCache = new WeakHashMap<>();
+    private static final WeakHashMap<Class<?>, FileCandidatePlan> sFileCandidatePlanCache = new WeakHashMap<>();
+
+    private static RemoteUrlPlan getRemoteUrlPlan(Class<?> type) {
+        synchronized (sRemoteUrlPlanCache) {
+            RemoteUrlPlan cached = sRemoteUrlPlanCache.get(type);
+            if (cached != null) return cached;
         }
-        Class<?> type = object.getClass();
-        if (type.isPrimitive() || type.isArray() || type.getName().startsWith("java.")
-                || type.getName().startsWith("android.content.")
-                || type.getName().startsWith("android.content.res.")
-                || type.getName().startsWith("android.view.")) {
-            return null;
-        }
-        seen.add(object);
-        for (Class<?> current = type; current != null && current != Object.class;
-             current = current.getSuperclass()) {
+        List<Field> fields = new ArrayList<>();
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
             for (Field field : current.getDeclaredFields()) {
                 try {
                     if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
@@ -2174,12 +2732,110 @@ public final class Bridge {
                         continue;
                     }
                     field.setAccessible(true);
-                    String found = findRemoteUrlInObject(field.get(object), depth + 1, seen);
-                    if (found != null) {
-                        return found;
+                    fields.add(field);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        RemoteUrlPlan plan = new RemoteUrlPlan(fields.toArray(new Field[0]));
+        synchronized (sRemoteUrlPlanCache) {
+            sRemoteUrlPlanCache.put(type, plan);
+        }
+        return plan;
+    }
+
+    private static FileCandidatePlan getFileCandidatePlan(Class<?> viewClass) {
+        synchronized (sFileCandidatePlanCache) {
+            FileCandidatePlan cached = sFileCandidatePlanCache.get(viewClass);
+            if (cached != null) return cached;
+        }
+        List<Field> named = new ArrayList<>();
+        List<Field> typedF = new ArrayList<>();
+        List<Method> typedM = new ArrayList<>();
+        for (Class<?> type = viewClass; type != null && type != Object.class; type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> fieldType = field.getType();
+                    if (fieldType == Uri.class || fieldType == File.class
+                            || fieldType == ParcelFileDescriptor.class) {
+                        field.setAccessible(true);
+                        typedF.add(field);
+                        String name = field.getName().toLowerCase(Locale.US);
+                        if (name.contains("uri") || name.contains("path") || name.contains("file")
+                                || name.contains("url") || name.contains("src") || name.contains("data")) {
+                            named.add(field);
+                        }
+                    } else if (fieldType == String.class) {
+                        String name = field.getName().toLowerCase(Locale.US);
+                        if (name.contains("uri") || name.contains("path") || name.contains("file")
+                                || name.contains("url") || name.contains("src") || name.contains("data")) {
+                            field.setAccessible(true);
+                            named.add(field);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
+            }
+            for (Method method : type.getDeclaredMethods()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                            || method.getParameterCount() != 0) {
+                        continue;
+                    }
+                    Class<?> returnType = method.getReturnType();
+                    if (returnType != Uri.class && returnType != File.class
+                            && returnType != ParcelFileDescriptor.class) {
+                        continue;
+                    }
+                    method.setAccessible(true);
+                    typedM.add(method);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        FileCandidatePlan plan = new FileCandidatePlan(
+                named.toArray(new Field[0]),
+                typedF.toArray(new Field[0]),
+                typedM.toArray(new Method[0]));
+        synchronized (sFileCandidatePlanCache) {
+            sFileCandidatePlanCache.put(viewClass, plan);
+        }
+        return plan;
+    }
+
+    private static String findRemoteUrlInObject(Object object, int depth,
+                                                java.util.Set<Object> seen) {
+        if (object == null || depth > 6 || seen.contains(object)) {
+            return null;
+        }
+        if (object instanceof Uri) {
+            String value = object.toString();
+            return isRemoteHttpUrl(value) ? value : null;
+        }
+        if (object instanceof String) {
+            String value = (String) object;
+            return isRemoteHttpUrl(value) ? value : null;
+        }
+        Class<?> type = object.getClass();
+        String typeName = type.getName();
+        if (type.isPrimitive() || type.isArray() || typeName.startsWith("java.")
+                || typeName.startsWith("android.content.")
+                || typeName.startsWith("android.content.res.")
+                || typeName.startsWith("android.view.")) {
+            return null;
+        }
+        seen.add(object);
+        RemoteUrlPlan plan = getRemoteUrlPlan(type);
+        for (Field field : plan.fields) {
+            try {
+                String found = findRemoteUrlInObject(field.get(object), depth + 1, seen);
+                if (found != null) {
+                    return found;
+                }
+            } catch (Throwable ignored) {
             }
         }
         return null;
@@ -2196,43 +2852,24 @@ public final class Bridge {
             if (isFileValue(tag)) {
                 return tag;
             }
+            FileCandidatePlan plan = getFileCandidatePlan(current.getClass());
             // Some apps (Weibo's LargeImageView2, for example) keep the source
             // Uri in an obfuscated field. Typed traversal recovers it without
             // depending on the field name.
             if (isImageLikeView(current) || isFileLikeView(current)) {
-                Object typed = findTypedFileValue(current);
+                Object typed = findTypedFileValue(current, plan);
                 if (typed != null) {
                     return typed;
                 }
             }
-            Class<?> type = current.getClass();
-            while (type != null && type != Object.class) {
-                for (Field field : type.getDeclaredFields()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-                            continue;
-                        }
-                        String name = field.getName().toLowerCase(Locale.US);
-                        if (!name.contains("uri") && !name.contains("path") && !name.contains("file")
-                                && !name.contains("url") && !name.contains("src")
-                                && !name.contains("data")) {
-                            continue;
-                        }
-                        Class<?> fieldType = field.getType();
-                        if (fieldType != Uri.class && fieldType != File.class
-                                && fieldType != ParcelFileDescriptor.class
-                                && fieldType != String.class) {
-                            continue;
-                        }
-                        field.setAccessible(true);
-                        Object value = field.get(current);
-                        if (isFileValue(value)) {
-                            return value;
-                        }
-                    } catch (Throwable ignored) {
+            for (Field field : plan.namedFields) {
+                try {
+                    Object value = field.get(current);
+                    if (isFileValue(value)) {
+                        return value;
                     }
+                } catch (Throwable ignored) {
                 }
-                type = type.getSuperclass();
             }
             if (!(current.getParent() instanceof View)) {
                 break;
@@ -2242,62 +2879,39 @@ public final class Bridge {
         return null;
     }
 
-    private static Object findTypedFileValue(View view) {
+    private static Object findTypedFileValue(View view, FileCandidatePlan plan) {
         Object pfdFallback = null;
-        Class<?> type = view.getClass();
-        while (type != null && type != Object.class) {
-            for (Field field : type.getDeclaredFields()) {
-                try {
-                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-                        continue;
-                    }
-                    Class<?> fieldType = field.getType();
-                    if (fieldType != Uri.class && fieldType != File.class
-                            && fieldType != ParcelFileDescriptor.class) {
-                        continue;
-                    }
-                    field.setAccessible(true);
-                    Object value = field.get(view);
-                    if (!isFileValue(value)) {
-                        continue;
-                    }
-                    if (value instanceof Uri || value instanceof File) {
-                        return value;
-                    }
-                    if (pfdFallback == null) {
-                        pfdFallback = value;
-                    }
-                } catch (Throwable ignored) {
+        for (Field field : plan.typedFields) {
+            try {
+                Object value = field.get(view);
+                if (!isFileValue(value)) {
+                    continue;
                 }
-            }
-            // Obfuscated getters are common; only accept zero-arg getters that
-            // return a file-ish type, never arbitrary Strings.
-            for (Method method : type.getDeclaredMethods()) {
-                try {
-                    if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
-                            || method.getParameterCount() != 0) {
-                        continue;
-                    }
-                    Class<?> returnType = method.getReturnType();
-                    if (returnType != Uri.class && returnType != File.class
-                            && returnType != ParcelFileDescriptor.class) {
-                        continue;
-                    }
-                    method.setAccessible(true);
-                    Object value = method.invoke(view);
-                    if (!isFileValue(value)) {
-                        continue;
-                    }
-                    if (value instanceof Uri || value instanceof File) {
-                        return value;
-                    }
-                    if (pfdFallback == null) {
-                        pfdFallback = value;
-                    }
-                } catch (Throwable ignored) {
+                if (value instanceof Uri || value instanceof File) {
+                    return value;
                 }
+                if (pfdFallback == null) {
+                    pfdFallback = value;
+                }
+            } catch (Throwable ignored) {
             }
-            type = type.getSuperclass();
+        }
+        // Obfuscated getters are common; only accept zero-arg getters that
+        // return a file-ish type, never arbitrary Strings.
+        for (Method method : plan.typedMethods) {
+            try {
+                Object value = method.invoke(view);
+                if (!isFileValue(value)) {
+                    continue;
+                }
+                if (value instanceof Uri || value instanceof File) {
+                    return value;
+                }
+                if (pfdFallback == null) {
+                    pfdFallback = value;
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return pfdFallback;
     }
@@ -2310,13 +2924,24 @@ public final class Bridge {
         return name.contains("File") || name.contains("Video") || name.contains("Media");
     }
 
+    private static boolean isLikelyLocalPath(String path) {
+        if (path == null || path.length() < 6 || path.indexOf('\n') >= 0 || path.contains("..")) {
+            return false;
+        }
+        return path.startsWith("/storage/")
+                || path.startsWith("/sdcard/")
+                || path.startsWith("/data/")
+                || path.startsWith("/mnt/")
+                || path.startsWith("/cache/");
+    }
+
     private static boolean isFileValue(Object value) {
         if (value instanceof Uri) {
             Uri uri = (Uri) value;
             String scheme = uri.getScheme();
             if ("file".equals(scheme)) {
                 String path = uri.getPath();
-                if (path != null) {
+                if (isLikelyLocalPath(path)) {
                     try {
                         File f = new File(path);
                         return f.isFile() && f.length() > 0;
@@ -2348,7 +2973,7 @@ public final class Bridge {
                 try {
                     Uri u = Uri.parse(string);
                     String path = u.getPath();
-                    if (path != null) {
+                    if (isLikelyLocalPath(path)) {
                         File f = new File(path);
                         return f.isFile() && f.length() > 0;
                     }
@@ -2356,7 +2981,7 @@ public final class Bridge {
                     return false;
                 }
             }
-            if (string.startsWith("/") && string.indexOf('\n') < 0) {
+            if (isLikelyLocalPath(string)) {
                 try {
                     File f = new File(string);
                     return f.isFile() && f.length() > 0;
@@ -2401,6 +3026,9 @@ public final class Bridge {
 
 
     private static float getTouchRawX() {
+        if (sUseOverrideTouch) {
+            return sOverrideTouchX;
+        }
         if (sLastTouchPoint != null && sLastTouchPoint.x > 0) {
             return sLastTouchPoint.x;
         }
@@ -2408,6 +3036,9 @@ public final class Bridge {
     }
 
     private static float getTouchRawY() {
+        if (sUseOverrideTouch) {
+            return sOverrideTouchY;
+        }
         if (sLastTouchPoint != null && sLastTouchPoint.y > 0) {
             return sLastTouchPoint.y;
         }
@@ -2433,6 +3064,10 @@ public final class Bridge {
             // The stock fetcher already found content. Keep its result instead
             // of running a second, potentially expensive extraction pass.
             if (origin != null && isBundleMeaningful(origin)) {
+                return sanitizeBundle(origin);
+            }
+            if (view != null && sLastPreExtractGen == sGestureGeneration
+                    && sLastPreExtractViewRef != null && sLastPreExtractViewRef.get() == view) {
                 return sanitizeBundle(origin);
             }
             if (view != null) {
@@ -3085,17 +3720,12 @@ public final class Bridge {
 
     private static Object tryInvokeNoArg(Object obj, String methodName) {
         if (obj == null || TextUtils.isEmpty(methodName)) return null;
-        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            try {
-                Method m = c.getDeclaredMethod(methodName);
-                m.setAccessible(true);
-                return m.invoke(obj);
-            } catch (NoSuchMethodException ignored) {
-            } catch (Throwable ignored) {
-                break;
-            }
+        try {
+            Method m = findMethod(obj.getClass(), methodName);
+            return m != null ? m.invoke(obj) : null;
+        } catch (Throwable ignored) {
+            return null;
         }
-        return null;
     }
 
     private static String unescapeXml(String s) {
@@ -3600,35 +4230,35 @@ public final class Bridge {
         }
     }
 
-    private static volatile java.util.HashMap<String, java.util.HashMap<String, java.util.ArrayList<DragRule>>> sRuleTable;
-    private static volatile boolean sRuleTableReady;
+    private static volatile String sRuleTablePkg;
+    private static volatile java.util.HashMap<String, java.util.ArrayList<DragRule>> sRuleTableByActivity;
+    private static volatile View sOverrideRuleSeed;
     private static volatile boolean sRuleEngineEnabled = true;
     private static volatile long sRuleHitGestureAt = -1;
     private static volatile java.util.ArrayList<RuleHit> sRuleHitCache;
 
-    private static void ensureRuleTable() {
-        if (sRuleTableReady) {
+    private static void ensureRuleTableForPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        if (pkg.equals(sRuleTablePkg) && sRuleTableByActivity != null) {
             return;
         }
         synchronized (DragRules.class) {
-            if (sRuleTableReady) {
+            if (pkg.equals(sRuleTablePkg) && sRuleTableByActivity != null) {
                 return;
             }
-            java.util.HashMap<String, java.util.HashMap<String, java.util.ArrayList<DragRule>>> table =
+            java.util.HashMap<String, java.util.ArrayList<DragRule>> byActivity =
                     new java.util.HashMap<>();
+            String prefix = pkg + "|";
             int rows = 0;
             for (String[] chunk : DragRules.CHUNKS) {
                 for (String row : chunk) {
-                    String[] cols = row.split("\\|", -1);
-                    if (cols.length < 4 || cols[0].isEmpty() || cols[1].isEmpty()) {
+                    String[] cols = CaptureTiming.parseRuleRowForPackage(row, prefix);
+                    if (cols == null || cols[1].isEmpty()) {
                         continue;
                     }
                     DragRule rule = new DragRule(cols);
-                    java.util.HashMap<String, java.util.ArrayList<DragRule>> byActivity = table.get(cols[0]);
-                    if (byActivity == null) {
-                        byActivity = new java.util.HashMap<>();
-                        table.put(cols[0], byActivity);
-                    }
                     java.util.ArrayList<DragRule> list = byActivity.get(cols[1]);
                     if (list == null) {
                         list = new java.util.ArrayList<>();
@@ -3638,9 +4268,9 @@ public final class Bridge {
                     rows++;
                 }
             }
-            sRuleTable = table;
-            sRuleTableReady = true;
-            Log.i(TAG, "drag rules ready: " + rows + " rules / " + table.size() + " packages");
+            sRuleTableByActivity = byActivity;
+            sRuleTablePkg = pkg;
+            Log.i(TAG, "drag rules ready for " + pkg + ": " + rows + " rules / " + byActivity.size() + " activities");
         }
     }
 
@@ -3682,17 +4312,17 @@ public final class Bridge {
      * the finger is actually on wins over any container rule above it.
      */
     private static java.util.ArrayList<RuleHit> computeRuleHits(View root) {
-        ensureRuleTable();
-        Context ctx = currentContext();
-        if (ctx == null) {
-            return null;
-        }
-        String pkg = ctx.getPackageName();
+        String pkg = sMyPackageName;
         if (pkg == null) {
+            Context ctx = currentContext();
+            pkg = ctx != null ? ctx.getPackageName() : null;
+        }
+        if (pkg == null || pkg.isEmpty()) {
             return null;
         }
-        java.util.HashMap<String, java.util.ArrayList<DragRule>> byActivity = sRuleTable.get(pkg);
-        if (byActivity == null) {
+        ensureRuleTableForPackage(pkg);
+        java.util.HashMap<String, java.util.ArrayList<DragRule>> byActivity = sRuleTableByActivity;
+        if (byActivity == null || byActivity.isEmpty()) {
             return null;
         }
         String activity = currentActivityName();
@@ -3713,7 +4343,12 @@ public final class Bridge {
         float rawX = getTouchRawX();
         float rawY = getTouchRawY();
         java.util.ArrayList<View> chain = new java.util.ArrayList<>();
-        collectPointChain(root, rawX, rawY, chain, 0, true);
+        View seed = sOverrideRuleSeed;
+        if (seed != null) {
+            collectSeedChain(seed, rawX, rawY, chain);
+        } else {
+            collectPointChain(root, rawX, rawY, chain, 0, true);
+        }
         if (chain.isEmpty()) {
             return null;
         }
@@ -3799,13 +4434,41 @@ public final class Bridge {
         }
     }
 
+    private static final int[] sTmpLoc = new int[2];
+
+    private static int[] screenLoc(View view) {
+        int[] loc = Looper.myLooper() == Looper.getMainLooper() ? sTmpLoc : new int[2];
+        view.getLocationOnScreen(loc);
+        return loc;
+    }
+
+    private static void collectSeedChain(View seed, float rawX, float rawY, java.util.List<View> out) {
+        if (seed == null || out == null) {
+            return;
+        }
+        java.util.ArrayList<View> ancestors = new java.util.ArrayList<>(16);
+        ViewParent parent = seed.getParent();
+        int guard = 0;
+        while (parent instanceof View && guard++ < 48) {
+            ancestors.add((View) parent);
+            parent = parent.getParent();
+        }
+        for (int i = ancestors.size() - 1; i >= 0; i--) {
+            out.add(ancestors.get(i));
+        }
+        int sizeBefore = out.size();
+        collectPointChain(seed, rawX, rawY, out, 0, true);
+        if (out.size() == sizeBefore) {
+            out.add(seed);
+        }
+    }
+
     private static boolean rectContainsPoint(View view, float rawX, float rawY, int slop) {
         if (view == null) {
             return false;
         }
         try {
-            int[] location = new int[2];
-            view.getLocationOnScreen(location);
+            int[] location = screenLoc(view);
             return rawX >= location[0] - slop && rawX <= location[0] + view.getWidth() + slop
                     && rawY >= location[1] - slop && rawY <= location[1] + view.getHeight() + slop;
         } catch (Throwable ignored) {
@@ -4027,7 +4690,7 @@ public final class Bridge {
                         bundle.putInt("catchType", 2);
                         result = bundle;
                     }
-                } else {
+                } else if (needsAnimatedProbe(view, result)) {
                     attachAnimatedSource(view, result);
                 }
             } else if ("file".equals(type) || "video".equals(type)) {
@@ -4552,6 +5215,74 @@ public final class Bridge {
      * @param force when true the class-name heuristic is skipped: the caller
      *              (a per-app drag rule) already declared this view as text.
      */
+    private static final class CustomTextPlan {
+        final Method[] methods;
+        final Field[] fields;
+
+        CustomTextPlan(Method[] methods, Field[] fields) {
+            this.methods = methods;
+            this.fields = fields;
+        }
+    }
+
+    private static final WeakHashMap<Class<?>, CustomTextPlan> sCustomTextPlanCache = new WeakHashMap<>();
+
+    private static CustomTextPlan getCustomTextPlan(Class<?> viewClass) {
+        synchronized (sCustomTextPlanCache) {
+            CustomTextPlan cached = sCustomTextPlanCache.get(viewClass);
+            if (cached != null) return cached;
+        }
+        List<Method> methods = new ArrayList<>();
+        List<Field> fields = new ArrayList<>();
+        for (Class<?> type = viewClass; type != null && type != Object.class
+                && type != View.class; type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                            || method.getParameterCount() != 0) {
+                        continue;
+                    }
+                    Class<?> returnType = method.getReturnType();
+                    if (returnType != CharSequence.class && returnType != String.class
+                            && !CharSequence.class.isAssignableFrom(returnType)) {
+                        continue;
+                    }
+                    String methodName = method.getName();
+                    if ("toString".equals(methodName) || "getClass".equals(methodName)
+                            || "getPackageName".equals(methodName)
+                            || methodName.contains("Accessibility")
+                            || methodName.contains("ClassName")
+                            || methodName.contains("Transition")
+                            || methodName.startsWith("set")) {
+                        continue;
+                    }
+                    method.setAccessible(true);
+                    methods.add(method);
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Field field : type.getDeclaredFields()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    if (!CharSequence.class.isAssignableFrom(field.getType())) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    fields.add(field);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        CustomTextPlan plan = new CustomTextPlan(
+                methods.toArray(new Method[0]), fields.toArray(new Field[0]));
+        synchronized (sCustomTextPlanCache) {
+            sCustomTextPlanCache.put(viewClass, plan);
+        }
+        return plan;
+    }
+
     private static Bundle extractCustomText(View view, boolean force) {
         if (view == null) {
             return null;
@@ -4566,51 +5297,23 @@ public final class Bridge {
         }
         String best = null;
         try {
-            for (Class<?> type = view.getClass(); type != null && type != Object.class
-                    && type != View.class; type = type.getSuperclass()) {
-                for (Method method : type.getDeclaredMethods()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
-                                || method.getParameterCount() != 0) {
-                            continue;
-                        }
-                        Class<?> returnType = method.getReturnType();
-                        if (returnType != CharSequence.class && returnType != String.class
-                                && !CharSequence.class.isAssignableFrom(returnType)) {
-                            continue;
-                        }
-                        String methodName = method.getName();
-                        if ("toString".equals(methodName) || "getClass".equals(methodName)
-                                || "getPackageName".equals(methodName)
-                                || methodName.contains("Accessibility")
-                                || methodName.contains("ClassName")
-                                || methodName.contains("Transition")
-                                || methodName.startsWith("set")) {
-                            continue;
-                        }
-                        method.setAccessible(true);
-                        Object value = method.invoke(view);
-                        if (value instanceof CharSequence && isMeaningfulUserText((CharSequence) value)) {
-                            best = pickLongerText(best, value.toString().trim());
-                        }
-                    } catch (Throwable ignored) {
+            CustomTextPlan plan = getCustomTextPlan(view.getClass());
+            for (Method method : plan.methods) {
+                try {
+                    Object value = method.invoke(view);
+                    if (value instanceof CharSequence && isMeaningfulUserText((CharSequence) value)) {
+                        best = pickLongerText(best, value.toString().trim());
                     }
+                } catch (Throwable ignored) {
                 }
-                for (Field field : type.getDeclaredFields()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-                            continue;
-                        }
-                        if (!CharSequence.class.isAssignableFrom(field.getType())) {
-                            continue;
-                        }
-                        field.setAccessible(true);
-                        Object value = field.get(view);
-                        if (value instanceof CharSequence && isMeaningfulUserText((CharSequence) value)) {
-                            best = pickLongerText(best, value.toString().trim());
-                        }
-                    } catch (Throwable ignored) {
+            }
+            for (Field field : plan.fields) {
+                try {
+                    Object value = field.get(view);
+                    if (value instanceof CharSequence && isMeaningfulUserText((CharSequence) value)) {
+                        best = pickLongerText(best, value.toString().trim());
                     }
+                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable ignored) {
@@ -4960,39 +5663,99 @@ public final class Bridge {
         return extractCustomBitmap(view, 0);
     }
 
-    private static List<Bitmap> collectBitmapFieldCandidates(View view) {
+    private static final class CustomBitmapPlan {
+        final Field[] directBitmapFields;
+        final Method[] mediaMethods;
+        final Field[] drawableFields;
+
+        CustomBitmapPlan(Field[] directBitmapFields, Method[] mediaMethods, Field[] drawableFields) {
+            this.directBitmapFields = directBitmapFields;
+            this.mediaMethods = mediaMethods;
+            this.drawableFields = drawableFields;
+        }
+    }
+
+    private static final WeakHashMap<Class<?>, CustomBitmapPlan> sCustomBitmapPlanCache = new WeakHashMap<>();
+
+    private static CustomBitmapPlan getCustomBitmapPlan(Class<?> viewClass) {
+        synchronized (sCustomBitmapPlanCache) {
+            CustomBitmapPlan cached = sCustomBitmapPlanCache.get(viewClass);
+            if (cached != null) return cached;
+        }
+        List<Field> directFields = new ArrayList<>();
+        List<Method> mediaMethods = new ArrayList<>();
+        List<Field> drawableFields = new ArrayList<>();
+        for (Class<?> type = viewClass; type != null && type != Object.class
+                && type != View.class; type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                            || method.getParameterCount() != 0) {
+                        continue;
+                    }
+                    String name = method.getName();
+                    if ("getDrawingCache".equals(name) || name.startsWith("set")) {
+                        continue;
+                    }
+                    Class<?> returnType = method.getReturnType();
+                    if (returnType == Bitmap.class || Drawable.class.isAssignableFrom(returnType)) {
+                        method.setAccessible(true);
+                        mediaMethods.add(method);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Field field : type.getDeclaredFields()) {
+                try {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> fieldType = field.getType();
+                    if (fieldType == Bitmap.class || fieldType == Bitmap[].class || fieldType == Object[].class) {
+                        field.setAccessible(true);
+                        directFields.add(field);
+                    } else if (Drawable.class.isAssignableFrom(fieldType)) {
+                        field.setAccessible(true);
+                        drawableFields.add(field);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        CustomBitmapPlan plan = new CustomBitmapPlan(
+                directFields.toArray(new Field[0]),
+                mediaMethods.toArray(new Method[0]),
+                drawableFields.toArray(new Field[0]));
+        synchronized (sCustomBitmapPlanCache) {
+            sCustomBitmapPlanCache.put(viewClass, plan);
+        }
+        return plan;
+    }
+
+    private static List<Bitmap> collectBitmapFieldCandidates(View view, CustomBitmapPlan plan) {
         List<Bitmap> result = new ArrayList<>();
         try {
-            for (Class<?> type = view.getClass(); type != null && type != Object.class
-                    && type != View.class; type = type.getSuperclass()) {
-                for (Field field : type.getDeclaredFields()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-                            continue;
-                        }
-                        Class<?> fieldType = field.getType();
-                        if (fieldType == Bitmap.class) {
-                            field.setAccessible(true);
-                            addBitmapCandidate(result, field.get(view));
-                        } else if (fieldType == Bitmap[].class) {
-                            field.setAccessible(true);
-                            Object value = field.get(view);
-                            if (value instanceof Bitmap[]) {
-                                for (Bitmap bitmap : (Bitmap[]) value) {
-                                    addBitmapCandidate(result, bitmap);
-                                }
-                            }
-                        } else if (fieldType == Object[].class) {
-                            field.setAccessible(true);
-                            Object value = field.get(view);
-                            if (value instanceof Object[]) {
-                                for (Object item : (Object[]) value) {
-                                    addBitmapCandidate(result, item);
-                                }
+            for (Field field : plan.directBitmapFields) {
+                try {
+                    Class<?> fieldType = field.getType();
+                    if (fieldType == Bitmap.class) {
+                        addBitmapCandidate(result, field.get(view));
+                    } else if (fieldType == Bitmap[].class) {
+                        Object value = field.get(view);
+                        if (value instanceof Bitmap[]) {
+                            for (Bitmap bitmap : (Bitmap[]) value) {
+                                addBitmapCandidate(result, bitmap);
                             }
                         }
-                    } catch (Throwable ignored) {
+                    } else if (fieldType == Object[].class) {
+                        Object value = field.get(view);
+                        if (value instanceof Object[]) {
+                            for (Object item : (Object[]) value) {
+                                addBitmapCandidate(result, item);
+                            }
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable ignored) {
@@ -5004,13 +5767,14 @@ public final class Bridge {
         if (view == null || depth > 6) {
             return null;
         }
+        CustomBitmapPlan plan = getCustomBitmapPlan(view.getClass());
         List<Bitmap> candidates = new ArrayList<>();
         // Weibo's MblogItemPicView / FeedItemPicView keep the real decoded
         // images in an Object[] field N (or direct Bitmap fields). Drawable
         // fields Q..V are placeholders/loading masks and are often fully
         // transparent; scanning them first produced a transparent 755x1006
         // "empty image". Prefer real Bitmap fields/arrays.
-        List<Bitmap> directBitmaps = collectBitmapFieldCandidates(view);
+        List<Bitmap> directBitmaps = collectBitmapFieldCandidates(view, plan);
         if (!directBitmaps.isEmpty()) {
             Bitmap directBest = chooseBestBitmap(directBitmaps);
             if (directBest != null) {
@@ -5018,54 +5782,38 @@ public final class Bridge {
             }
         }
         try {
-            for (Class<?> type = view.getClass(); type != null && type != Object.class
-                    && type != View.class; type = type.getSuperclass()) {
-                for (Method method : type.getDeclaredMethods()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
-                                || method.getParameterCount() != 0) {
-                            continue;
-                        }
-                        String name = method.getName();
-                        if ("getDrawingCache".equals(name) || name.startsWith("set")) {
-                            continue;
-                        }
-                        Class<?> returnType = method.getReturnType();
-                        if (returnType == Bitmap.class) {
-                            method.setAccessible(true);
-                            Object value = method.invoke(view);
-                            addBitmapCandidate(candidates, value);
-                        } else if (Drawable.class.isAssignableFrom(returnType)) {
-                            method.setAccessible(true);
-                            Object value = method.invoke(view);
-                            addDrawableCandidate(candidates, value, view);
-                        }
-                    } catch (Throwable ignored) {
+            for (Method method : plan.mediaMethods) {
+                try {
+                    Class<?> returnType = method.getReturnType();
+                    Object value = method.invoke(view);
+                    if (returnType == Bitmap.class) {
+                        addBitmapCandidate(candidates, value);
+                    } else {
+                        addDrawableCandidate(candidates, value, view);
                     }
+                } catch (Throwable ignored) {
                 }
-                for (Field field : type.getDeclaredFields()) {
-                    try {
-                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-                            continue;
-                        }
-                        Class<?> fieldType = field.getType();
-                        if (fieldType == Bitmap.class) {
-                            field.setAccessible(true);
-                            addBitmapCandidate(candidates, field.get(view));
-                        } else if (fieldType == Bitmap[].class) {
-                            field.setAccessible(true);
-                            Object value = field.get(view);
-                            if (value instanceof Bitmap[]) {
-                                for (Bitmap bitmap : (Bitmap[]) value) {
-                                    addBitmapCandidate(candidates, bitmap);
-                                }
+            }
+            for (Field field : plan.directBitmapFields) {
+                try {
+                    Class<?> fieldType = field.getType();
+                    if (fieldType == Bitmap.class) {
+                        addBitmapCandidate(candidates, field.get(view));
+                    } else if (fieldType == Bitmap[].class) {
+                        Object value = field.get(view);
+                        if (value instanceof Bitmap[]) {
+                            for (Bitmap bitmap : (Bitmap[]) value) {
+                                addBitmapCandidate(candidates, bitmap);
                             }
-                        } else if (Drawable.class.isAssignableFrom(fieldType)) {
-                            field.setAccessible(true);
-                            addDrawableCandidate(candidates, field.get(view), view);
                         }
-                    } catch (Throwable ignored) {
                     }
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Field field : plan.drawableFields) {
+                try {
+                    addDrawableCandidate(candidates, field.get(view), view);
+                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable ignored) {
@@ -6119,47 +6867,124 @@ public final class Bridge {
         }
     }
 
-    private static Object getComposeSemanticsOwner(View view) {
-        View target = resolveAndroidComposeView(view);
-        if (target == null) {
-            target = view;
+    private static final class ComposeOwnerPlan {
+        final Method[] getters;
+        final Field[] fields;
+
+        ComposeOwnerPlan(Method[] getters, Field[] fields) {
+            this.getters = getters;
+            this.fields = fields;
+        }
+    }
+
+    private static final class ComposeRootPlan {
+        final Method directMethod;
+        final Method[] candidateMethods;
+
+        ComposeRootPlan(Method directMethod, Method[] candidateMethods) {
+            this.directMethod = directMethod;
+            this.candidateMethods = candidateMethods;
+        }
+    }
+
+    private static final class ComposeNodePlan {
+        final Field unmergedBoolField;
+        final Method[] preferredBoundsMethods;
+        final Method[] fallbackBoundsMethods;
+        final Method configMethod;
+        final Field[] configFields;
+        final Method[] configFallbackMethods;
+        final Method getChildrenMethod;
+        final Method[] getChildrenPrefixMethods;
+        final Method[] twoBoolMethods;
+        final Method[] listBoolMethods;
+        final Method[] zeroArgListMethods;
+        final Method[] oneBoolListMethods;
+        final Field[] listFields;
+
+        ComposeNodePlan(
+                Field unmergedBoolField,
+                Method[] preferredBoundsMethods,
+                Method[] fallbackBoundsMethods,
+                Method configMethod,
+                Field[] configFields,
+                Method[] configFallbackMethods,
+                Method getChildrenMethod,
+                Method[] getChildrenPrefixMethods,
+                Method[] twoBoolMethods,
+                Method[] listBoolMethods,
+                Method[] zeroArgListMethods,
+                Method[] oneBoolListMethods,
+                Field[] listFields) {
+            this.unmergedBoolField = unmergedBoolField;
+            this.preferredBoundsMethods = preferredBoundsMethods;
+            this.fallbackBoundsMethods = fallbackBoundsMethods;
+            this.configMethod = configMethod;
+            this.configFields = configFields;
+            this.configFallbackMethods = configFallbackMethods;
+            this.getChildrenMethod = getChildrenMethod;
+            this.getChildrenPrefixMethods = getChildrenPrefixMethods;
+            this.twoBoolMethods = twoBoolMethods;
+            this.listBoolMethods = listBoolMethods;
+            this.zeroArgListMethods = zeroArgListMethods;
+            this.oneBoolListMethods = oneBoolListMethods;
+            this.listFields = listFields;
+        }
+    }
+
+    private static final class ComposeBoxPlan {
+        final Field leftF;
+        final Field topF;
+        final Field rightF;
+        final Field bottomF;
+        final boolean hasFourNumericFields;
+
+        ComposeBoxPlan(Field leftF, Field topF, Field rightF, Field bottomF, boolean hasFourNumericFields) {
+            this.leftF = leftF;
+            this.topF = topF;
+            this.rightF = rightF;
+            this.bottomF = bottomF;
+            this.hasFourNumericFields = hasFourNumericFields;
+        }
+    }
+
+    private static final WeakHashMap<Class<?>, ComposeOwnerPlan> sComposeOwnerPlanCache = new WeakHashMap<>();
+    private static final WeakHashMap<Class<?>, ComposeRootPlan> sComposeRootPlanCache = new WeakHashMap<>();
+    private static final WeakHashMap<Class<?>, ComposeNodePlan> sComposeNodePlanCache = new WeakHashMap<>();
+    private static final WeakHashMap<Class<?>, ComposeBoxPlan> sComposeBoxPlanCache = new WeakHashMap<>();
+
+    private static ComposeOwnerPlan getComposeOwnerPlan(Class<?> targetClass) {
+        synchronized (sComposeOwnerPlanCache) {
+            ComposeOwnerPlan cached = sComposeOwnerPlanCache.get(targetClass);
+            if (cached != null) return cached;
+        }
+        List<Method> getters = new ArrayList<>();
+        List<Field> fields = new ArrayList<>();
+        Method named = findMethod(targetClass, "getSemanticsOwner");
+        if (named != null) {
+            getters.add(named);
         }
         try {
-            Method m = findMethod(target.getClass(), "getSemanticsOwner");
-            if (m != null) {
-                m.setAccessible(true);
-                Object res = m.invoke(target);
-                if (res != null) return res;
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            for (Class<?> c = target.getClass(); c != null && c != ViewGroup.class && c != Object.class; c = c.getSuperclass()) {
-                Field f = findFieldOrNull(c, "semanticsOwner");
-                if (f != null) {
-                    f.setAccessible(true);
-                    Object res = f.get(target);
-                    if (res != null) return res;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            for (Method m : target.getClass().getMethods()) {
-                if (m.getParameterCount() == 0 && m.getReturnType().getSimpleName().contains("SemanticsOwner")) {
+            for (Method m : targetClass.getMethods()) {
+                if (m.getParameterCount() == 0
+                        && m.getReturnType().getSimpleName().contains("SemanticsOwner")
+                        && !getters.contains(m)) {
                     m.setAccessible(true);
-                    Object res = m.invoke(target);
-                    if (res != null) return res;
+                    getters.add(m);
                 }
             }
         } catch (Throwable ignored) {
         }
-        // Full R8 obfuscation fallback: match field/method whose type has a 0-arg method returning SemanticsNode
-        try {
-            for (Class<?> c = target.getClass(); c != null && c != ViewGroup.class && c != Object.class; c = c.getSuperclass()) {
-                for (Field f : c.getDeclaredFields()) {
-                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
-                    Class<?> ft = f.getType();
+        for (Class<?> c = targetClass; c != null && c != ViewGroup.class && c != Object.class; c = c.getSuperclass()) {
+            Field f = findFieldOrNull(c, "semanticsOwner");
+            if (f != null) {
+                f.setAccessible(true);
+                fields.add(f);
+            }
+            try {
+                for (Field df : c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(df.getModifiers())) continue;
+                    Class<?> ft = df.getType();
                     if (ft.isPrimitive() || ft.isArray() || View.class.isAssignableFrom(ft)) continue;
                     String fn = ft.getName();
                     if (fn.startsWith("java.") || fn.startsWith("android.") || fn.startsWith("kotlin.")) continue;
@@ -6167,45 +6992,37 @@ public final class Bridge {
                         if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
                                 && m.getParameterCount() == 0
                                 && isPlausibleSemanticsNodeClass(m.getReturnType())) {
-                            f.setAccessible(true);
-                            Object cand = f.get(target);
-                            if (cand != null) {
-                                return cand;
+                            df.setAccessible(true);
+                            if (!fields.contains(df)) {
+                                fields.add(df);
                             }
+                            break;
                         }
                     }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
-        return null;
+        ComposeOwnerPlan plan = new ComposeOwnerPlan(
+                getters.toArray(new Method[0]), fields.toArray(new Field[0]));
+        synchronized (sComposeOwnerPlanCache) {
+            sComposeOwnerPlanCache.put(targetClass, plan);
+        }
+        return plan;
     }
 
-    private static Object getComposeUnmergedRoot(Object owner) {
-        if (owner == null) {
-            return null;
+    private static ComposeRootPlan getComposeRootPlan(Class<?> ownerClass) {
+        synchronized (sComposeRootPlanCache) {
+            ComposeRootPlan cached = sComposeRootPlanCache.get(ownerClass);
+            if (cached != null) return cached;
         }
-        try {
-            Method m = findMethod(owner.getClass(), "getUnmergedRootSemanticsNode");
-            if (m != null) {
-                m.setAccessible(true);
-                return m.invoke(owner);
-            }
-        } catch (Throwable ignored) {
+        Method direct = findMethod(ownerClass, "getUnmergedRootSemanticsNode");
+        if (direct == null) {
+            direct = findMethod(ownerClass, "getRootSemanticsNode");
         }
+        List<Method> candidates = new ArrayList<>();
         try {
-            Method m = findMethod(owner.getClass(), "getRootSemanticsNode");
-            if (m != null) {
-                m.setAccessible(true);
-                return m.invoke(owner);
-            }
-        } catch (Throwable ignored) {
-        }
-        // ProGuard fallback (e.g. Ldf9;->a()Laf9; or so5.a() -> po5):
-        // Prefer the method returning a SemanticsNode whose mergingEnabled (boolean field) is false (unmerged root)
-        Object firstNodeCandidate = null;
-        try {
-            for (Method m : owner.getClass().getDeclaredMethods()) {
+            for (Method m : ownerClass.getDeclaredMethods()) {
                 if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != 0) {
                     continue;
                 }
@@ -6214,22 +7031,218 @@ public final class Bridge {
                     continue;
                 }
                 if (isPlausibleSemanticsNodeClass(rt) || "a".equals(m.getName())) {
-                    try {
+                    m.setAccessible(true);
+                    candidates.add(m);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        ComposeRootPlan plan = new ComposeRootPlan(direct, candidates.toArray(new Method[0]));
+        synchronized (sComposeRootPlanCache) {
+            sComposeRootPlanCache.put(ownerClass, plan);
+        }
+        return plan;
+    }
+
+    private static ComposeNodePlan getComposeNodePlan(Class<?> nodeClass) {
+        synchronized (sComposeNodePlanCache) {
+            ComposeNodePlan cached = sComposeNodePlanCache.get(nodeClass);
+            if (cached != null) return cached;
+        }
+        Field unmergedBool = null;
+        try {
+            for (Field f : nodeClass.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == boolean.class) {
+                    f.setAccessible(true);
+                    unmergedBool = f;
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String[] preferredBoundsNames = new String[]{"getBoundsInRoot", "g", "getBoundsInWindow", "h", "m"};
+        List<Method> prefBounds = new ArrayList<>();
+        for (String name : preferredBoundsNames) {
+            Method m = findMethod(nodeClass, name);
+            if (m != null && m.getParameterCount() == 0) {
+                prefBounds.add(m);
+            }
+        }
+        List<Method> fbBounds = new ArrayList<>();
+        Method configM = findMethod(nodeClass, "getConfig");
+        if (configM == null) {
+            configM = findMethod(nodeClass, "getUnmergedConfig");
+        }
+        List<Field> cfgFields = new ArrayList<>();
+        List<Method> cfgFallback = new ArrayList<>();
+        Method chMethod = findMethod(nodeClass, "getChildren");
+        if (chMethod != null && (java.lang.reflect.Modifier.isStatic(chMethod.getModifiers())
+                || chMethod.getParameterCount() != 0)) {
+            chMethod = null;
+        }
+        List<Method> chPrefix = new ArrayList<>();
+        try {
+            for (Method m : nodeClass.getMethods()) {
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && m.getParameterCount() == 0
+                        && m.getName().startsWith("getChildren")) {
+                    m.setAccessible(true);
+                    chPrefix.add(m);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        List<Method> twoBool = new ArrayList<>();
+        List<Method> listBool = new ArrayList<>();
+        List<Method> zeroList = new ArrayList<>();
+        List<Method> oneBoolList = new ArrayList<>();
+        List<Field> lFields = new ArrayList<>();
+        try {
+            for (Field f : nodeClass.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (List.class.isAssignableFrom(ft)) {
+                    f.setAccessible(true);
+                    lFields.add(f);
+                }
+                if (!ft.isPrimitive() && ft != String.class) {
+                    f.setAccessible(true);
+                    cfgFields.add(f);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            for (Method m : nodeClass.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                Class<?> rt = m.getReturnType();
+                int pc = m.getParameterCount();
+                if (pc == 0 && !rt.isPrimitive() && rt != void.class && rt != List.class) {
+                    m.setAccessible(true);
+                    fbBounds.add(m);
+                    if (rt != String.class) {
+                        cfgFallback.add(m);
+                    }
+                }
+                if (List.class.isAssignableFrom(rt)) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 2 && pts[0] == boolean.class && pts[1] == boolean.class) {
                         m.setAccessible(true);
-                        Object res = m.invoke(owner);
-                        if (res != null) {
-                            if (firstNodeCandidate == null) {
-                                firstNodeCandidate = res;
-                            }
-                            if (isUnmergedSemanticsNode(res)) {
-                                return res;
-                            }
-                        }
-                    } catch (Throwable ignored) {
+                        twoBool.add(m);
+                    } else if (pts.length == 2 && List.class.isAssignableFrom(pts[0]) && pts[1] == boolean.class) {
+                        m.setAccessible(true);
+                        listBool.add(m);
+                    } else if (pts.length == 0) {
+                        m.setAccessible(true);
+                        zeroList.add(m);
+                    } else if (pts.length == 1 && pts[0] == boolean.class) {
+                        m.setAccessible(true);
+                        oneBoolList.add(m);
                     }
                 }
             }
         } catch (Throwable ignored) {
+        }
+        ComposeNodePlan plan = new ComposeNodePlan(
+                unmergedBool,
+                prefBounds.toArray(new Method[0]),
+                fbBounds.toArray(new Method[0]),
+                configM,
+                cfgFields.toArray(new Field[0]),
+                cfgFallback.toArray(new Method[0]),
+                chMethod,
+                chPrefix.toArray(new Method[0]),
+                twoBool.toArray(new Method[0]),
+                listBool.toArray(new Method[0]),
+                zeroList.toArray(new Method[0]),
+                oneBoolList.toArray(new Method[0]),
+                lFields.toArray(new Field[0]));
+        synchronized (sComposeNodePlanCache) {
+            sComposeNodePlanCache.put(nodeClass, plan);
+        }
+        return plan;
+    }
+
+    private static ComposeBoxPlan getComposeBoxPlan(Class<?> boxClass) {
+        synchronized (sComposeBoxPlanCache) {
+            ComposeBoxPlan cached = sComposeBoxPlanCache.get(boxClass);
+            if (cached != null) return cached;
+        }
+        Field leftF = findFieldIgnoreCase(boxClass, "left", "a");
+        Field topF = findFieldIgnoreCase(boxClass, "top", "b");
+        Field rightF = findFieldIgnoreCase(boxClass, "right", "c");
+        Field bottomF = findFieldIgnoreCase(boxClass, "bottom", "d");
+        if (leftF != null) leftF.setAccessible(true);
+        if (topF != null) topF.setAccessible(true);
+        if (rightF != null) rightF.setAccessible(true);
+        if (bottomF != null) bottomF.setAccessible(true);
+        int floatCount = 0;
+        try {
+            for (Field f : boxClass.getDeclaredFields()) {
+                if (f.getType() == float.class || f.getType() == Float.class || f.getType() == int.class) {
+                    floatCount++;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        ComposeBoxPlan plan = new ComposeBoxPlan(leftF, topF, rightF, bottomF, floatCount >= 4);
+        synchronized (sComposeBoxPlanCache) {
+            sComposeBoxPlanCache.put(boxClass, plan);
+        }
+        return plan;
+    }
+
+    private static Object getComposeSemanticsOwner(View view) {
+        View target = resolveAndroidComposeView(view);
+        if (target == null) {
+            target = view;
+        }
+        if (target == null) return null;
+        ComposeOwnerPlan plan = getComposeOwnerPlan(target.getClass());
+        for (Method m : plan.getters) {
+            try {
+                Object res = m.invoke(target);
+                if (res != null) return res;
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : plan.fields) {
+            try {
+                Object res = f.get(target);
+                if (res != null) return res;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Object getComposeUnmergedRoot(Object owner) {
+        if (owner == null) {
+            return null;
+        }
+        ComposeRootPlan plan = getComposeRootPlan(owner.getClass());
+        if (plan.directMethod != null) {
+            try {
+                return plan.directMethod.invoke(owner);
+            } catch (Throwable ignored) {
+            }
+        }
+        // ProGuard fallback (e.g. Ldf9;->a()Laf9; or so5.a() -> po5):
+        // Prefer the method returning a SemanticsNode whose mergingEnabled (boolean field) is false (unmerged root)
+        Object firstNodeCandidate = null;
+        for (Method m : plan.candidateMethods) {
+            try {
+                Object res = m.invoke(owner);
+                if (res != null) {
+                    if (firstNodeCandidate == null) {
+                        firstNodeCandidate = res;
+                    }
+                    if (isUnmergedSemanticsNode(res)) {
+                        return res;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return firstNodeCandidate;
     }
@@ -6237,11 +7250,9 @@ public final class Bridge {
     private static boolean isUnmergedSemanticsNode(Object node) {
         if (node == null) return false;
         try {
-            for (Field f : node.getClass().getDeclaredFields()) {
-                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == boolean.class) {
-                    f.setAccessible(true);
-                    return !f.getBoolean(node);
-                }
+            ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+            if (plan.unmergedBoolField != null) {
+                return !plan.unmergedBoolField.getBoolean(node);
             }
         } catch (Throwable ignored) {
         }
@@ -6252,48 +7263,34 @@ public final class Bridge {
         if (node == null) {
             return null;
         }
-        String[] preferredNames = new String[]{"getBoundsInRoot", "g", "getBoundsInWindow", "h", "m"};
-        for (String name : preferredNames) {
+        ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+        for (Method m : plan.preferredBoundsMethods) {
             try {
-                Method m = findMethod(node.getClass(), name);
-                if (m != null && m.getParameterCount() == 0) {
-                    m.setAccessible(true);
-                    Object boundsObj = m.invoke(node);
-                    Rect r = toRectFromFourBox(boundsObj);
-                    if (r != null && (r.width() > 0 || r.height() > 0)) {
-                        return r;
-                    }
+                Object boundsObj = m.invoke(node);
+                Rect r = toRectFromFourBox(boundsObj);
+                if (r != null && (r.width() > 0 || r.height() > 0)) {
+                    return r;
                 }
             } catch (Throwable ignored) {
             }
         }
         Rect fallbackEmpty = null;
-        try {
-            for (Method m : node.getClass().getDeclaredMethods()) {
-                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                        && m.getParameterCount() == 0
-                        && !m.getReturnType().isPrimitive()
-                        && m.getReturnType() != void.class
-                        && m.getReturnType() != List.class) {
-                    try {
-                        m.setAccessible(true);
-                        Object res = m.invoke(node);
-                        if (res != null && hasFourBoxFields(res)) {
-                            Rect r = toRectFromFourBox(res);
-                            if (r != null) {
-                                if (r.width() > 0 || r.height() > 0) {
-                                    return r;
-                                }
-                                if (fallbackEmpty == null) {
-                                    fallbackEmpty = r;
-                                }
-                            }
+        for (Method m : plan.fallbackBoundsMethods) {
+            try {
+                Object res = m.invoke(node);
+                if (res != null && hasFourBoxFields(res)) {
+                    Rect r = toRectFromFourBox(res);
+                    if (r != null) {
+                        if (r.width() > 0 || r.height() > 0) {
+                            return r;
                         }
-                    } catch (Throwable ignored) {
+                        if (fallbackEmpty == null) {
+                            fallbackEmpty = r;
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         return fallbackEmpty;
     }
@@ -6301,20 +7298,12 @@ public final class Bridge {
     private static Rect toRectFromFourBox(Object boundsObj) {
         if (boundsObj == null) return null;
         try {
-            Class<?> bc = boundsObj.getClass();
-            Field leftF = findFieldIgnoreCase(bc, "left", "a");
-            Field topF = findFieldIgnoreCase(bc, "top", "b");
-            Field rightF = findFieldIgnoreCase(bc, "right", "c");
-            Field bottomF = findFieldIgnoreCase(bc, "bottom", "d");
-            if (leftF != null && topF != null && rightF != null && bottomF != null) {
-                leftF.setAccessible(true);
-                topF.setAccessible(true);
-                rightF.setAccessible(true);
-                bottomF.setAccessible(true);
-                float l = ((Number) leftF.get(boundsObj)).floatValue();
-                float t = ((Number) topF.get(boundsObj)).floatValue();
-                float r = ((Number) rightF.get(boundsObj)).floatValue();
-                float b = ((Number) bottomF.get(boundsObj)).floatValue();
+            ComposeBoxPlan plan = getComposeBoxPlan(boundsObj.getClass());
+            if (plan.leftF != null && plan.topF != null && plan.rightF != null && plan.bottomF != null) {
+                float l = ((Number) plan.leftF.get(boundsObj)).floatValue();
+                float t = ((Number) plan.topF.get(boundsObj)).floatValue();
+                float r = ((Number) plan.rightF.get(boundsObj)).floatValue();
+                float b = ((Number) plan.bottomF.get(boundsObj)).floatValue();
                 return new Rect(Math.round(l), Math.round(t), Math.round(r), Math.round(b));
             }
         } catch (Throwable ignored) {
@@ -6324,13 +7313,7 @@ public final class Bridge {
 
     private static boolean hasFourBoxFields(Object obj) {
         if (obj == null) return false;
-        int floatCount = 0;
-        for (Field f : obj.getClass().getDeclaredFields()) {
-            if (f.getType() == float.class || f.getType() == Float.class || f.getType() == int.class) {
-                floatCount++;
-            }
-        }
-        return floatCount >= 4;
+        return getComposeBoxPlan(obj.getClass()).hasFourNumericFields;
     }
 
     private static boolean boundsContainExactTouch(Rect bounds, float localX, float localY, float rawX, float rawY) {
@@ -6370,54 +7353,31 @@ public final class Bridge {
         if (node == null) {
             return null;
         }
-        try {
-            Method m = findMethod(node.getClass(), "getConfig");
-            if (m != null) {
-                m.setAccessible(true);
-                return m.invoke(node);
+        ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+        if (plan.configMethod != null) {
+            try {
+                return plan.configMethod.invoke(node);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
-        try {
-            Method m = findMethod(node.getClass(), "getUnmergedConfig");
-            if (m != null) {
-                m.setAccessible(true);
-                return m.invoke(node);
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            for (Field f : node.getClass().getDeclaredFields()) {
-                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
-                    f.setAccessible(true);
-                    Object val = f.get(node);
-                    if (val != null && (f.getType().getSimpleName().contains("SemanticsConfiguration") || hasMapOrEntries(val))) {
-                        return val;
-                    }
+        for (Field f : plan.configFields) {
+            try {
+                Object val = f.get(node);
+                if (val != null && (f.getType().getSimpleName().contains("SemanticsConfiguration") || hasMapOrEntries(val))) {
+                    return val;
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         // ProGuard fallback (e.g. Laf9;->k()Lte9; or po5.k() -> jo5)
-        try {
-            for (Method m : node.getClass().getDeclaredMethods()) {
-                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                        && m.getParameterCount() == 0
-                        && !m.getReturnType().isPrimitive()
-                        && m.getReturnType() != void.class
-                        && m.getReturnType() != List.class
-                        && m.getReturnType() != String.class) {
-                    try {
-                        m.setAccessible(true);
-                        Object res = m.invoke(node);
-                        if (res != null && hasMapOrEntries(res)) {
-                            return res;
-                        }
-                    } catch (Throwable ignored) {
-                    }
+        for (Method m : plan.configFallbackMethods) {
+            try {
+                Object res = m.invoke(node);
+                if (res != null && hasMapOrEntries(res)) {
+                    return res;
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         return null;
     }
@@ -6436,95 +7396,84 @@ public final class Bridge {
         if (node == null) {
             return null;
         }
-        try {
-            Method m = findMethod(node.getClass(), "getChildren");
-            if (m != null && !java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 0) {
-                m.setAccessible(true);
-                Object res = m.invoke(node);
+        ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+        if (plan.getChildrenMethod != null) {
+            try {
+                Object res = plan.getChildrenMethod.invoke(node);
                 if (res instanceof List && !((List<?>) res).isEmpty()) {
                     return (List<Object>) res;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            for (Method m : node.getClass().getMethods()) {
-                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                        && m.getParameterCount() == 0
-                        && m.getName().startsWith("getChildren")) {
-                    try {
-                        m.setAccessible(true);
-                        Object res = m.invoke(node);
-                        if (res instanceof List && !((List<?>) res).isEmpty()) {
-                            return (List<Object>) res;
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        // ProGuard fallback 1: s(ArrayList, boolean) -> unmergedChildren$ui_release (e.g. Laf9;->s(ArrayList, Z))
-        // and i(boolean, boolean) -> getChildren$ui_release(includeReplacedSemantics=true, includeFakeNodes=false)
-        List<Object> emptyFallback = null;
-        for (Method m : node.getClass().getDeclaredMethods()) {
-            try {
-                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                        || !List.class.isAssignableFrom(m.getReturnType())) {
-                    continue;
-                }
-                Class<?>[] pts = m.getParameterTypes();
-                if (pts.length == 2 && pts[0] == boolean.class && pts[1] == boolean.class) {
-                    m.setAccessible(true);
-                    Object res = m.invoke(node, Boolean.TRUE, Boolean.FALSE);
-                    if (res instanceof List) {
-                        List<Object> list = (List<Object>) res;
-                        if (!list.isEmpty()) {
-                            return list;
-                        }
-                        emptyFallback = list;
-                    }
-                    Object res2 = m.invoke(node, Boolean.FALSE, Boolean.FALSE);
-                    if (res2 instanceof List && !((List<?>) res2).isEmpty()) {
-                        return (List<Object>) res2;
-                    }
-                } else if (pts.length == 2 && List.class.isAssignableFrom(pts[0]) && pts[1] == boolean.class) {
-                    m.setAccessible(true);
-                    ArrayList<Object> acc = new ArrayList<>();
-                    Object res = m.invoke(node, acc, Boolean.FALSE);
-                    if (res instanceof List && !((List<?>) res).isEmpty()) {
-                        return (List<Object>) res;
-                    }
-                    if (!acc.isEmpty()) {
-                        return acc;
-                    }
-                } else if (pts.length == 0) {
-                    m.setAccessible(true);
-                    Object res = m.invoke(node);
-                    if (res instanceof List && !((List<?>) res).isEmpty()) {
-                        return (List<Object>) res;
-                    }
-                } else if (pts.length == 1 && pts[0] == boolean.class) {
-                    m.setAccessible(true);
-                    Object res = m.invoke(node, Boolean.TRUE);
-                    if (res instanceof List && !((List<?>) res).isEmpty()) {
-                        return (List<Object>) res;
-                    }
                 }
             } catch (Throwable ignored) {
             }
         }
-        try {
-            for (Field f : node.getClass().getDeclaredFields()) {
-                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && List.class.isAssignableFrom(f.getType())) {
-                    f.setAccessible(true);
-                    Object res = f.get(node);
-                    if (res instanceof List && !((List<?>) res).isEmpty()) {
-                        return (List<Object>) res;
-                    }
+        for (Method m : plan.getChildrenPrefixMethods) {
+            try {
+                Object res = m.invoke(node);
+                if (res instanceof List && !((List<?>) res).isEmpty()) {
+                    return (List<Object>) res;
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        }
+        // ProGuard fallback 1: s(ArrayList, boolean) -> unmergedChildren$ui_release (e.g. Laf9;->s(ArrayList, Z))
+        // and i(boolean, boolean) -> getChildren$ui_release(includeReplacedSemantics=true, includeFakeNodes=false)
+        List<Object> emptyFallback = null;
+        for (Method m : plan.twoBoolMethods) {
+            try {
+                Object res = m.invoke(node, Boolean.TRUE, Boolean.FALSE);
+                if (res instanceof List) {
+                    List<Object> list = (List<Object>) res;
+                    if (!list.isEmpty()) {
+                        return list;
+                    }
+                    emptyFallback = list;
+                }
+                Object res2 = m.invoke(node, Boolean.FALSE, Boolean.FALSE);
+                if (res2 instanceof List && !((List<?>) res2).isEmpty()) {
+                    return (List<Object>) res2;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : plan.listBoolMethods) {
+            try {
+                ArrayList<Object> acc = new ArrayList<>();
+                Object res = m.invoke(node, acc, Boolean.FALSE);
+                if (res instanceof List && !((List<?>) res).isEmpty()) {
+                    return (List<Object>) res;
+                }
+                if (!acc.isEmpty()) {
+                    return acc;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : plan.zeroArgListMethods) {
+            try {
+                Object res = m.invoke(node);
+                if (res instanceof List && !((List<?>) res).isEmpty()) {
+                    return (List<Object>) res;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : plan.oneBoolListMethods) {
+            try {
+                Object res = m.invoke(node, Boolean.TRUE);
+                if (res instanceof List && !((List<?>) res).isEmpty()) {
+                    return (List<Object>) res;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : plan.listFields) {
+            try {
+                Object res = f.get(node);
+                if (res instanceof List && !((List<?>) res).isEmpty()) {
+                    return (List<Object>) res;
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return emptyFallback;
     }
@@ -7370,18 +8319,11 @@ public final class Bridge {
                     payload.putString("coordinate", (String) coordinate);
                 }
                 // AES has already completed its long-press and extraction
-                // pipeline. Do NOT mark the gesture as moved: a stationary
-                // long-press must still reach the app (Weibo multi-select
-                // etc.). The system drag starts later, once the finger leaves
-                // the drag circle, by ping().
-                sDragOriginX = getTouchRawX();
-                sDragOriginY = getTouchRawY();
-                sPendingPayload = payload;
-                sPendingContent = content;
-                sPendingGeneration = sGestureGeneration;
+                // pipeline. By default keep preview only until leaving the drag circle,
+                // unless "immediate drag shadow" is enabled.
                 dismissTextSelectionUi(sLastTouchView);
-                Log.i(TAG, "long press preview only; drag waits for real move");
-                forwardToPortal(payload, content, false);
+                Log.i(TAG, "deliverContent ready immediate=" + sImmediateDragShadow);
+                onRecognitionSucceeded(sLastTouchView, payload, content);
             }
         } catch (Throwable throwable) {
             Log.w(TAG, "deliverContent failed", throwable);
@@ -7451,13 +8393,16 @@ public final class Bridge {
     // checks the magic refuses the file. Detect the pattern, advertise it as image/gif
     // and rewrite the six header bytes while staging so the target accepts it.
     private static byte[] readHead(ParcelFileDescriptor pfd, int count) {
-        if (pfd == null) {
+        if (pfd == null || count <= 0) {
             return null;
         }
         try {
             byte[] buf = new byte[count];
             int read = android.system.Os.pread(pfd.getFileDescriptor(), buf, 0, count, 0L);
-            return read >= 6 ? buf : null;
+            if (read <= 0) {
+                return null;
+            }
+            return read == count ? buf : java.util.Arrays.copyOf(buf, read);
         } catch (Throwable ignored) {
             return null;
         }
@@ -7484,22 +8429,11 @@ public final class Bridge {
     }
 
     private static String sniffMimeByMagic(ParcelFileDescriptor pfd) {
-        byte[] head = readHead(pfd, 12);
+        byte[] head = readHead(pfd, 32);
         if (head == null) {
             return null;
         }
-        if (head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46
-                && head[3] == 0x38 && (head[4] == 0x37 || head[4] == 0x39)) {
-            return "image/gif";                      // GIF87a / GIF89a
-        }
-        if (isMangledGif(head, 12)) {
-            return "image/gif";                      // QQ obfuscated sticker GIF
-        }
-        if (head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
-                && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50) {
-            return "image/webp";                     // RIFF....WEBP
-        }
-        return null;
+        return CaptureTiming.detectImageMimeFromMagic(head, head.length);
     }
 
     /**
@@ -7510,16 +8444,17 @@ public final class Bridge {
      */
     private static boolean isAnimatedDescriptor(ParcelFileDescriptor pfd) {
         byte[] head = readHead(pfd, 24);
-        if (head == null) {
+        if (head == null || head.length < 6) {
             return false;
         }
         if (head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46) {
             return true;
         }
-        if (isMangledGif(head, 24)) {
+        if (isMangledGif(head, head.length)) {
             return true;
         }
-        return head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
+        return head.length >= 21
+                && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
                 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50
                 && head[12] == 0x56 && head[13] == 0x50 && head[14] == 0x38 && head[15] == 0x58
                 && (head[20] & 0x02) != 0;           // VP8X flags: ANIMATION
@@ -7612,12 +8547,29 @@ public final class Bridge {
         }
     }
 
+    private static boolean needsAnimatedProbe(View view, Bundle result) {
+        if (view == null || result == null) {
+            return false;
+        }
+        if (result.getInt("catchType", 0) != 2) {
+            return false;
+        }
+        if (result.getParcelable("filePfd") != null) {
+            return false;
+        }
+        if (!TextUtils.isEmpty(result.getString("fileName"))
+                || !TextUtils.isEmpty(result.getString("animatedSourcePath"))) {
+            return false;
+        }
+        return shouldProbeAnimated(view);
+    }
+
     /**
      * Only probe where an animated original plausibly exists: QQ's URLDrawable-backed
-     * views. Everything else keeps the old, cheap extraction path.
+     * views, WeChat's image/emoji views, and animated Drawables. Never probes TextViews or containers.
      */
     private static boolean shouldProbeAnimated(View view) {
-        if (view == null) {
+        if (view == null || view instanceof TextView) {
             return false;
         }
         try {
@@ -7638,28 +8590,144 @@ public final class Bridge {
                     }
                 }
             }
-            Context ctx = view.getContext();
-            String pkg = ctx == null ? null : ctx.getPackageName();
-            // WeChat's sticker view is a custom View, so probing by package is the only
-            // reliable gate there.
-            return "com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg);
+            String pkg = sMyPackageName;
+            if (pkg == null) {
+                Context ctx = view.getContext();
+                pkg = ctx == null ? null : ctx.getPackageName();
+            }
+            // WeChat's sticker view (ChattingEmojiView) and QQ stickers must still
+            // be image/emoji views, never generic TextViews or layout containers.
+            if ("com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg)) {
+                if (view instanceof ImageView || isImageLikeView(view)) {
+                    return true;
+                }
+                String viewName = view.getClass().getName();
+                return viewName.contains("Emoji") || viewName.contains("Sticker")
+                        || viewName.contains("Emoticon");
+            }
+            return false;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private static java.io.File findAnimatedFile(View root, java.util.List<String> hashes) {
-        if (root == null) {
-            return null;
+    private static final String[] ANIMATED_ACCESSOR_NAMES = {
+            "getURL", "getUrl", "getUrlString", "getOriginUrl", "getSrcUrl",
+            "getSourceUri", "getUri", "getFilePath", "getLocalPath", "getImagePath",
+            "getPath", "getSrcPath", "getCacheKey", "getRequest", "getImageRequest",
+            "getParams", "getBytes", "getByteBuffer", "getSourceBytes", "getData",
+            "getSource", "getDrawable", "getState", "getConstantState", "getOrigin",
+            "getOriginal", "getTarget", "getContent", "getBuffer", "getGifBuffer"
+    };
+
+    private static final class AnimatedClassPlan {
+        final Method[] accessors;
+        final Field[] fields;
+
+        AnimatedClassPlan(Method[] accessors, Field[] fields) {
+            this.accessors = accessors;
+            this.fields = fields;
         }
+    }
+
+    private static final WeakHashMap<Class<?>, AnimatedClassPlan> sAnimatedClassPlanCache =
+            new WeakHashMap<>();
+
+    private static AnimatedClassPlan getAnimatedClassPlan(Class<?> type) {
+        synchronized (sAnimatedClassPlanCache) {
+            AnimatedClassPlan cached = sAnimatedClassPlanCache.get(type);
+            if (cached != null) return cached;
+        }
+        List<Method> methods = new ArrayList<>();
+        for (String name : ANIMATED_ACCESSOR_NAMES) {
+            Method m = findMethod(type, name);
+            if (m != null && !java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                    && m.getParameterCount() == 0) {
+                methods.add(m);
+            }
+        }
+        List<Field> fields = new ArrayList<>();
+        Class<?> cursor = type;
+        int levels = 0;
+        while (cursor != null && cursor != Object.class && levels++ < 6) {
+            try {
+                for (Field field : cursor.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                    Class<?> ft = field.getType();
+                    if (ft.isPrimitive() && !ft.isArray()) continue;
+                    field.setAccessible(true);
+                    fields.add(field);
+                }
+            } catch (Throwable ignored) {
+                break;
+            }
+            cursor = cursor.getSuperclass();
+        }
+        AnimatedClassPlan plan = new AnimatedClassPlan(
+                methods.toArray(new Method[0]), fields.toArray(new Field[0]));
+        synchronized (sAnimatedClassPlanCache) {
+            sAnimatedClassPlanCache.put(type, plan);
+        }
+        return plan;
+    }
+
+    private static final class AnimatedProbeHint {
+        final String packageName;
+        final ArrayList<String> candidatePaths = new ArrayList<>();
+        final ArrayList<byte[]> candidateBytes = new ArrayList<>();
+        final ArrayList<String> hashes = new ArrayList<>();
+        final int[] drawableGeometry;
+
+        AnimatedProbeHint(String packageName, int[] drawableGeometry) {
+            this.packageName = packageName;
+            this.drawableGeometry = drawableGeometry;
+        }
+
+        boolean isEmpty() {
+            return candidatePaths.isEmpty() && candidateBytes.isEmpty()
+                    && hashes.isEmpty() && drawableGeometry == null;
+        }
+    }
+
+    private static final class ResolvedAnimation {
+        final File file;
+        final byte[] bytes;
+        final String mime;
+
+        ResolvedAnimation(File file, byte[] bytes, String mime) {
+            this.file = file;
+            this.bytes = bytes;
+            this.mime = mime;
+        }
+    }
+
+    private static final AtomicInteger sAnimatedHintSeq = new AtomicInteger();
+    private static final java.util.LinkedHashMap<Integer, AnimatedProbeHint> sPendingAnimatedHints =
+            new java.util.LinkedHashMap<Integer, AnimatedProbeHint>(8, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, AnimatedProbeHint> eldest) {
+                    return size() > 8;
+                }
+            };
+
+    private static AnimatedProbeHint collectAnimatedProbeHint(View root) {
+        if (root == null) return null;
+        String pkg = sMyPackageName;
+        if (pkg == null) {
+            Context ctx = root.getContext();
+            pkg = ctx == null ? null : ctx.getPackageName();
+        }
+        int[] geometry = null;
+        if ("com.tencent.mobileqq".equals(pkg) && root instanceof ImageView) {
+            geometry = drawableGeometry(((ImageView) root).getDrawable());
+        }
+        AnimatedProbeHint hint = new AnimatedProbeHint(pkg, geometry);
         java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
         java.util.ArrayDeque<Object> queue = new java.util.ArrayDeque<>();
         java.util.ArrayDeque<Integer> depths = new java.util.ArrayDeque<>();
-        StringBuilder diag = new StringBuilder();
-        int[] paths = new int[]{0};
         queue.add(root);
         depths.add(0);
-        int budget = 900;
+        int budget = 180;
         while (!queue.isEmpty() && budget-- > 0) {
             Object node = queue.poll();
             Integer depthBox = depths.poll();
@@ -7667,67 +8735,66 @@ public final class Bridge {
             if (node == null || seen.put(node, Boolean.TRUE) != null) {
                 continue;
             }
-            if (node instanceof java.io.File) {
-                if (isAnimatedFile((java.io.File) node)) {
-                    return (java.io.File) node;
+            if (node instanceof File) {
+                String path = ((File) node).getAbsolutePath();
+                if (!hint.candidatePaths.contains(path) && hint.candidatePaths.size() < 16) {
+                    hint.candidatePaths.add(path);
                 }
                 continue;
             }
             if (node instanceof String) {
                 String text = (String) node;
                 if (text.length() <= 512) {
-                    if (paths[0] < 6
-                            && (text.startsWith("/") || text.startsWith("file:") || text.contains("://"))) {
-                        paths[0]++;
-                        diag.append(" [").append(text).append(']');
+                    if (hint.hashes.size() < 8 && text.length() == 32 && isHexHash(text)
+                            && !hint.hashes.contains(text)) {
+                        hint.hashes.add(text);
                     }
-                    // Sticker views usually carry only the content hash, not a path.
-                    if (hashes != null && hashes.size() < 8 && text.length() == 32 && isHexHash(text)) {
-                        hashes.add(text);
-                    }
-                    java.io.File candidate = fileFromString(text);
-                    if (isAnimatedFile(candidate)) {
-                        Log.i(TAG, "findAnimatedFile hit via string: " + candidate);
-                        return candidate;
+                    if ((text.startsWith("/") || text.startsWith("file:"))
+                            && hint.candidatePaths.size() < 16
+                            && !hint.candidatePaths.contains(text)) {
+                        hint.candidatePaths.add(text);
                     }
                 }
                 continue;
             }
             if (node instanceof byte[]) {
-                java.io.File fromBytes = bytesToTempFile(root.getContext(), (byte[]) node);
-                if (fromBytes != null) {
-                    Log.i(TAG, "findAnimatedFile hit via byte[] node");
-                    return fromBytes;
+                byte[] b = (byte[]) node;
+                if (b.length >= 32 && b.length <= 32 * 1024 * 1024 && isAnimatedHead(b)
+                        && hint.candidateBytes.size() < 2) {
+                    hint.candidateBytes.add(b);
                 }
                 continue;
             }
             if (node instanceof java.nio.ByteBuffer) {
                 java.nio.ByteBuffer buffer = ((java.nio.ByteBuffer) node).duplicate();
-                byte[] copy = new byte[Math.min(buffer.remaining(), 8 * 1024 * 1024)];
-                buffer.get(copy);
-                java.io.File fromBytes = bytesToTempFile(root.getContext(), copy);
-                if (fromBytes != null) {
-                    Log.i(TAG, "findAnimatedFile hit via ByteBuffer node");
-                    return fromBytes;
+                buffer.position(0);
+                int len = Math.min(buffer.remaining(), 32 * 1024 * 1024);
+                if (len >= 32 && hint.candidateBytes.size() < 2) {
+                    byte[] copy = new byte[len];
+                    buffer.get(copy);
+                    if (isAnimatedHead(copy)) {
+                        hint.candidateBytes.add(copy);
+                    }
                 }
                 continue;
             }
             if (node instanceof Uri) {
-                java.io.File candidate = fileFromString(((Uri) node).toString());
-                if (isAnimatedFile(candidate)) {
-                    return candidate;
+                String uriStr = node.toString();
+                if (uriStr.startsWith("file:") && hint.candidatePaths.size() < 16
+                        && !hint.candidatePaths.contains(uriStr)) {
+                    hint.candidatePaths.add(uriStr);
                 }
                 continue;
             }
             if (node instanceof java.net.URL) {
-                java.io.File candidate = fileFromString(((java.net.URL) node).getPath());
-                if (isAnimatedFile(candidate)) {
-                    Log.i(TAG, "findAnimatedFile hit via URL: " + candidate);
-                    return candidate;
+                String p = ((java.net.URL) node).getPath();
+                if (!TextUtils.isEmpty(p) && hint.candidatePaths.size() < 16
+                        && !hint.candidatePaths.contains(p)) {
+                    hint.candidatePaths.add(p);
                 }
                 continue;
             }
-            if (depth >= 5) {
+            if (depth >= 3) {
                 continue;
             }
             Class<?> type = node.getClass();
@@ -7735,93 +8802,112 @@ public final class Bridge {
             if (typeName.startsWith("java.") || typeName.startsWith("android.graphics.Bitmap")) {
                 continue;
             }
-            // URLDrawable keeps its source in mUrl / mParams rather than in a File.
-            String[] accessors = {"getURL", "getUrl", "getUrlString", "getOriginUrl", "getSrcUrl",
-                    "getSourceUri", "getUri", "getFilePath", "getLocalPath", "getImagePath",
-                    "getPath", "getSrcPath", "getCacheKey", "getRequest", "getImageRequest",
-                    "getParams", "getBytes", "getByteBuffer", "getSourceBytes", "getData",
-                    "getSource", "getDrawable", "getState", "getConstantState", "getOrigin",
-                    "getOriginal", "getTarget", "getContent", "getBuffer", "getGifBuffer"};
-            for (String accessor : accessors) {
+            AnimatedClassPlan plan = getAnimatedClassPlan(type);
+            for (Method method : plan.accessors) {
                 try {
-                    Object value = type.getMethod(accessor).invoke(node);
+                    Object value = method.invoke(node);
                     if (value != null) {
-                        // Libra's GifDrawable (and most GIF wrappers) keep the encoded
-                        // bytes; staging those is more robust than finding a file.
                         if (value instanceof byte[]) {
-                            java.io.File fromBytes = bytesToTempFile(root.getContext(), (byte[]) value);
-                            if (fromBytes != null) {
-                                Log.i(TAG, "findAnimatedFile hit via " + accessor + " bytes");
-                                return fromBytes;
+                            byte[] b = (byte[]) value;
+                            if (b.length >= 32 && b.length <= 32 * 1024 * 1024 && isAnimatedHead(b)
+                                    && hint.candidateBytes.size() < 2) {
+                                hint.candidateBytes.add(b);
                             }
-                        }
-                        // Glide's GifDrawable exposes the encoded GIF through getBuffer().
-                        if (value instanceof java.nio.ByteBuffer) {
+                        } else if (value instanceof java.nio.ByteBuffer) {
                             java.nio.ByteBuffer buffer = ((java.nio.ByteBuffer) value).duplicate();
                             buffer.position(0);
-                            byte[] copy = new byte[Math.min(buffer.remaining(), 32 * 1024 * 1024)];
-                            buffer.get(copy);
-                            java.io.File fromBuffer = bytesToTempFile(root.getContext(), copy);
-                            if (fromBuffer != null) {
-                                Log.i(TAG, "findAnimatedFile hit via " + accessor + " buffer");
-                                return fromBuffer;
-                            }
-                        }
-                        // URLDrawable.getURL() returns java.net.URL, whose toString is
-                        // "file:/storage/..." (single slash). Normalise before judging.
-                        String asPath = null;
-                        if (value instanceof java.net.URL) {
-                            asPath = ((java.net.URL) value).getPath();
-                        } else if (value instanceof String) {
-                            asPath = (String) value;
-                        }
-                        if (asPath != null) {
-                            java.io.File direct = fileFromString(asPath);
-                            if (direct != null) {
-                                boolean animated = isAnimatedFile(direct);
-                                Log.i(TAG, "accessor " + accessor + " -> " + direct
-                                        + " exists=" + direct.isFile() + " animated=" + animated);
-                                if (animated) {
-                                    return direct;
+                            int len = Math.min(buffer.remaining(), 32 * 1024 * 1024);
+                            if (len >= 32 && hint.candidateBytes.size() < 2) {
+                                byte[] copy = new byte[len];
+                                buffer.get(copy);
+                                if (isAnimatedHead(copy)) {
+                                    hint.candidateBytes.add(copy);
                                 }
                             }
+                        } else if (value instanceof java.net.URL) {
+                            String p = ((java.net.URL) value).getPath();
+                            if (!TextUtils.isEmpty(p) && hint.candidatePaths.size() < 16
+                                    && !hint.candidatePaths.contains(p)) {
+                                hint.candidatePaths.add(p);
+                            }
+                        } else if (value instanceof String) {
+                            String s = (String) value;
+                            if ((s.startsWith("/") || s.startsWith("file:"))
+                                    && hint.candidatePaths.size() < 16
+                                    && !hint.candidatePaths.contains(s)) {
+                                hint.candidatePaths.add(s);
+                            }
+                        } else {
+                            queue.add(value);
+                            depths.add(depth + 1);
                         }
-                        if (diag.length() < 400) {
-                            diag.append(" {").append(accessor).append('=')
-                                    .append(value.getClass().getSimpleName()).append(':')
-                                    .append(String.valueOf(value)).append('}');
-                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Field field : plan.fields) {
+                try {
+                    Object value = field.get(node);
+                    if (value != null) {
                         queue.add(value);
                         depths.add(depth + 1);
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            Class<?> cursor = type;
-            int levels = 0;
-            while (cursor != null && cursor != Object.class && levels++ < 6) {
-                java.lang.reflect.Field[] fields;
-                try {
-                    fields = cursor.getDeclaredFields();
-                } catch (Throwable throwable) {
-                    break;
+        }
+        return hint.isEmpty() ? null : hint;
+    }
+
+    private static AnimatedProbeHint takeAnimatedHint(int hintId) {
+        if (hintId <= 0) return null;
+        synchronized (sPendingAnimatedHints) {
+            return sPendingAnimatedHints.get(hintId);
+        }
+    }
+
+    private static String sniffAnimatedBytesMime(byte[] head) {
+        if (head != null && head.length >= 12 && head[0] == 0x52 && head[1] == 0x49
+                && head[2] == 0x46 && head[3] == 0x46) {
+            return "image/webp";
+        }
+        return "image/gif";
+    }
+
+    private static ResolvedAnimation resolveAnimatedHintOnBg(Context ctx, AnimatedProbeHint hint) {
+        if (hint == null) return null;
+        try {
+            for (byte[] bytes : hint.candidateBytes) {
+                if (isAnimatedHead(bytes)) {
+                    return new ResolvedAnimation(null, bytes, sniffAnimatedBytesMime(bytes));
                 }
-                for (java.lang.reflect.Field field : fields) {
-                    try {
-                        field.setAccessible(true);
-                        Object value = field.get(node);
-                        if (value != null) {
-                            queue.add(value);
-                            depths.add(depth + 1);
-                        }
-                    } catch (Throwable ignored) {
+            }
+            for (String path : hint.candidatePaths) {
+                File candidate = fileFromString(path);
+                if (isAnimatedFile(candidate)) {
+                    String mime = sniffAnimatedBytesMime(readHeadFile(candidate));
+                    return new ResolvedAnimation(candidate, null, mime);
+                }
+            }
+            if (ctx != null && !hint.hashes.isEmpty()) {
+                for (String hash : hint.hashes) {
+                    File resolved = resolveEmojiByHash(ctx, hash);
+                    if (resolved != null) {
+                        String mime = sniffAnimatedBytesMime(readHeadFile(resolved));
+                        return new ResolvedAnimation(resolved, null, mime);
                     }
                 }
-                cursor = cursor.getSuperclass();
             }
+            if (ctx != null && hint.drawableGeometry != null) {
+                File resolved = findQqStickerByGeometry(ctx, hint.drawableGeometry);
+                if (resolved != null) {
+                    String mime = sniffAnimatedBytesMime(readHeadFile(resolved));
+                    return new ResolvedAnimation(resolved, null, mime);
+                }
+            }
+        } catch (Throwable throwable) {
+            Log.w(TAG, "resolveAnimatedHintOnBg failed", throwable);
         }
-        Log.i(TAG, "findAnimatedFile: no hit, seen=" + seen.size() + " paths=" + diag
-                + " hashes=" + (hashes == null ? "-" : hashes));
         return null;
     }
 
@@ -8127,53 +9213,22 @@ public final class Bridge {
             if (!TextUtils.isEmpty(result.getString("fileName"))) {
                 return;
             }
-            boolean probe = shouldProbeAnimated(view);
-            String drawableName = "?";
-            try {
-                if (view instanceof ImageView) {
-                    android.graphics.drawable.Drawable d = ((ImageView) view).getDrawable();
-                    drawableName = d == null ? "null" : d.getClass().getName();
-                }
-            } catch (Throwable ignored) {
-            }
-            Log.i(TAG, "probe animated: view=" + view.getClass().getName()
-                    + " drawable=" + drawableName + " probe=" + probe);
-            if (!probe) {
+            if (!shouldProbeAnimated(view)) {
                 return;
             }
-            java.util.ArrayList<String> hashes = new java.util.ArrayList<>();
-            java.io.File file = findAnimatedFile(view, hashes);
-            if (file == null && !hashes.isEmpty()) {
-                Context ctx = view.getContext();
-                for (String hash : hashes) {
-                    file = resolveEmojiByHash(ctx, hash);
-                    if (file != null) {
-                        Log.i(TAG, "resolved sticker by hash " + hash + " -> " + file);
-                        break;
-                    }
-                }
-            }
-            if (file == null) {
-                Context ctx = view.getContext();
-                android.graphics.drawable.Drawable drawable = view instanceof ImageView
-                        ? ((ImageView) view).getDrawable() : null;
-                int[] geometry = drawableGeometry(drawable);
-                file = findQqStickerByGeometry(ctx, geometry);
-                if (file != null) {
-                    Log.i(TAG, "resolved sticker by geometry "
-                            + (geometry == null ? "-"
-                            : geometry[0] + "x" + geometry[1] + "/" + geometry[2] + "f")
-                            + " -> " + file);
-                }
-            }
-            if (file == null) {
-                logDrawableApi(view);
+            AnimatedProbeHint hint = collectAnimatedProbeHint(view);
+            if (hint == null) {
                 return;
             }
-            result.putString("animatedSourcePath", file.getAbsolutePath());
-            result.putString("mimeType", "image/gif");
-            Log.i(TAG, "attachAnimatedSource " + file.getAbsolutePath()
-                    + " " + file.length() + " bytes");
+            int hintId = sAnimatedHintSeq.incrementAndGet();
+            synchronized (sPendingAnimatedHints) {
+                sPendingAnimatedHints.put(hintId, hint);
+            }
+            result.putInt("animatedHintId", hintId);
+            Log.d(TAG, "attachAnimatedSource queued hintId=" + hintId
+                    + " paths=" + hint.candidatePaths.size()
+                    + " bytes=" + hint.candidateBytes.size()
+                    + " hashes=" + hint.hashes.size());
         } catch (Throwable throwable) {
             Log.w(TAG, "attachAnimatedSource failed", throwable);
         }
@@ -8185,6 +9240,296 @@ public final class Bridge {
      * SystemUI module and retry. There is deliberately no app-provider
      * fallback: all drag payload staging lives in SystemUI now.
      */
+    private static boolean copyStreamWithGifRepair(
+            InputStream input, OutputStream out, String name, String[] outSniffedMime) {
+        if (input == null || out == null) {
+            return false;
+        }
+        try {
+            byte[] buffer = new byte[65536];
+            int count;
+            long total = 0;
+            boolean firstChunk = true;
+            while ((count = input.read(buffer)) > 0) {
+                if (firstChunk) {
+                    firstChunk = false;
+                    if (isMangledGif(buffer, count)) {
+                        repairMangledGif(buffer, count);
+                        Log.i(TAG, "repaired mangled GIF header for " + name);
+                        if (outSniffedMime != null) {
+                            outSniffedMime[0] = "image/gif";
+                        }
+                    } else if (outSniffedMime != null && outSniffedMime[0] == null) {
+                        outSniffedMime[0] = detectImageMimeFromHead(buffer, count);
+                    }
+                }
+                out.write(buffer, 0, count);
+                total += count;
+                if (total > 128L * 1024 * 1024) {
+                    Log.w(TAG, "staged stream too large, aborting: " + name);
+                    return false;
+                }
+            }
+            out.flush();
+            return total > 0;
+        } catch (Throwable throwable) {
+            Log.w(TAG, "copyStreamWithGifRepair failed for " + name, throwable);
+            return false;
+        }
+    }
+
+    private static String detectImageMimeFromHead(byte[] data, int len) {
+        return CaptureTiming.detectImageMimeFromMagic(data, len);
+    }
+
+    private static final class StagedRef {
+        final String cacheName;
+        final Uri cleanUri;
+        final String tentativeMime;
+
+        StagedRef(String cacheName, Uri cleanUri, String tentativeMime) {
+            this.cacheName = cacheName;
+            this.cleanUri = cleanUri;
+            this.tentativeMime = tentativeMime;
+        }
+    }
+
+    private static void commitStaging(Context context, String cacheName, boolean ok, String resolvedMime) {
+        if (context == null || TextUtils.isEmpty(cacheName)) {
+            return;
+        }
+        try {
+            Uri.Builder b = Uri.parse(SYSUI_INCOMING_PREFIX + "__commit__").buildUpon()
+                    .appendQueryParameter("name", cacheName)
+                    .appendQueryParameter("ok", ok ? "1" : "0");
+            if (!TextUtils.isEmpty(resolvedMime)) {
+                b.appendQueryParameter("mime", resolvedMime);
+            }
+            try (android.database.Cursor ignored = context.getContentResolver().query(
+                    b.build(), null, null, null, null)) {
+                // Triggers atomic .hp_part rename or failure wakeup in SystemUI.
+            }
+        } catch (Throwable throwable) {
+            Log.w(TAG, "commitStaging failed for " + cacheName, throwable);
+        }
+    }
+
+    private static String suffixForMimeOrName(String mime, String name, String fallback) {
+        String lowerMime = mime == null ? "" : mime.toLowerCase(Locale.US);
+        if (lowerMime.contains("png")) return ".png";
+        if (lowerMime.contains("webp")) return ".webp";
+        if (lowerMime.contains("jpeg") || lowerMime.contains("jpg")) return ".jpg";
+        if (lowerMime.contains("gif")) return ".gif";
+        if (lowerMime.contains("bmp")) return ".bmp";
+        if (lowerMime.contains("heic")) return ".heic";
+        if (lowerMime.contains("heif")) return ".heif";
+        if (lowerMime.contains("avif")) return ".avif";
+        if (name != null) {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && dot < name.length() - 1) {
+                return name.substring(dot);
+            }
+        }
+        return fallback;
+    }
+
+    private static StagedRef scheduleAsyncStaging(
+            Context context,
+            Bundle payload,
+            ParcelFileDescriptor filePfd,
+            Uri externalUri,
+            String sourceName,
+            String sourceMime,
+            String animatedPath,
+            int animatedHintId,
+            Bitmap dragBitmap,
+            boolean preferPngForGif,
+            boolean animatedOriginal) {
+        if (context == null) {
+            return null;
+        }
+        Context appContext = context.getApplicationContext();
+        if (appContext == null) {
+            appContext = context;
+        }
+        AnimatedProbeHint animHint = takeAnimatedHint(animatedHintId);
+        boolean likelyAnimated = animatedOriginal
+                || !TextUtils.isEmpty(animatedPath)
+                || (animHint != null && (!animHint.candidateBytes.isEmpty()
+                        || !animHint.candidatePaths.isEmpty()
+                        || !animHint.hashes.isEmpty()));
+        String defaultExt = ".bin";
+        String tentativeMime = sourceMime;
+        if (likelyAnimated) {
+            defaultExt = ".gif";
+            tentativeMime = "image/gif";
+        } else if (dragBitmap != null && (filePfd == null || preferPngForGif)
+                && (externalUri == null || isPortalUri(externalUri))) {
+            boolean hasAlpha = dragBitmap.hasAlpha();
+            defaultExt = hasAlpha ? ".png" : ".jpg";
+            tentativeMime = hasAlpha ? "image/png" : "image/jpeg";
+        } else if (filePfd != null && (TextUtils.isEmpty(tentativeMime)
+                || "application/octet-stream".equals(tentativeMime))) {
+            String sniffedHead = sniffMimeByMagic(filePfd);
+            if (!TextUtils.isEmpty(sniffedHead)) {
+                tentativeMime = sniffedHead;
+            }
+        }
+        String suffix = suffixForMimeOrName(tentativeMime, sourceName, defaultExt);
+        String name = sourceName;
+        if (TextUtils.isEmpty(name)) {
+            name = "drag_" + SystemClock.uptimeMillis() + "_" + sStagingSeq.incrementAndGet() + suffix;
+        } else {
+            if (CaptureTiming.shouldAppendSniffedSuffix(
+                    name, mimeForStagedFile(name, null), tentativeMime)) {
+                name = name + suffix;
+            }
+            name = name.replaceAll("[/\\\\\\x00-\\x1f]", "_");
+        }
+        if (TextUtils.isEmpty(tentativeMime)) {
+            tentativeMime = mimeForStagedFile(name, "application/octet-stream");
+        }
+        final Uri cleanUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(name));
+        final Uri writeUri = cleanUri.buildUpon().appendQueryParameter("staging", "1").build();
+        ParcelFileDescriptor dup = null;
+        if (filePfd != null) {
+            try {
+                dup = filePfd.dup();
+            } catch (Throwable throwable) {
+                Log.w(TAG, "scheduleAsyncStaging dup failed", throwable);
+            }
+        }
+        final ParcelFileDescriptor workerPfd = dup;
+        final Context workerCtx = appContext;
+        final String workerName = name;
+        final String initialMime = tentativeMime;
+        if (payload != null) {
+            payload.putString("stagedCacheName", workerName);
+            payload.putString("stagedImageUri", cleanUri.toString());
+        }
+        sStagingExecutor.execute(() -> {
+            boolean ok = false;
+            String finalMime = initialMime;
+            OutputStream output = null;
+            try {
+                output = openSystemUiOutput(workerCtx, writeUri);
+                if (output != null) {
+                    try (OutputStream out = output) {
+                        output = null;
+                        String[] sniffed = new String[1];
+                        if (externalUri != null && !isPortalUri(externalUri)) {
+                            try (ParcelFileDescriptor extPfd =
+                                         workerCtx.getContentResolver().openFileDescriptor(externalUri, "r")) {
+                                if (extPfd != null && extPfd.getStatSize() != 0) {
+                                    try (InputStream in = new FileInputStream(extPfd.getFileDescriptor())) {
+                                        ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                        if (ok) {
+                                            String cType = workerCtx.getContentResolver().getType(externalUri);
+                                            finalMime = sniffed[0] != null ? sniffed[0]
+                                                    : (!TextUtils.isEmpty(cType) ? cType : initialMime);
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (!ok && workerPfd != null && !preferPngForGif) {
+                            try {
+                                if (workerPfd.getFileDescriptor() != null
+                                        && workerPfd.getFileDescriptor().valid()) {
+                                    android.system.Os.lseek(
+                                            workerPfd.getFileDescriptor(), 0,
+                                            android.system.OsConstants.SEEK_SET);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            try (InputStream in = new FileInputStream(workerPfd.getFileDescriptor())) {
+                                ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                if (ok && sniffed[0] != null) {
+                                    finalMime = sniffed[0];
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (!ok && !TextUtils.isEmpty(animatedPath)) {
+                            try (InputStream in = new FileInputStream(new File(animatedPath))) {
+                                ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                if (ok) {
+                                    finalMime = sniffed[0] != null ? sniffed[0] : "image/gif";
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (!ok && animHint != null) {
+                            ResolvedAnimation res = resolveAnimatedHintOnBg(workerCtx, animHint);
+                            if (res != null) {
+                                if (res.bytes != null && res.bytes.length > 0) {
+                                    byte[] bytesToWrite = res.bytes;
+                                    if (isMangledGif(bytesToWrite, bytesToWrite.length)) {
+                                        bytesToWrite = bytesToWrite.clone();
+                                        repairMangledGif(bytesToWrite, bytesToWrite.length);
+                                    }
+                                    out.write(bytesToWrite);
+                                    out.flush();
+                                    ok = true;
+                                    finalMime = !TextUtils.isEmpty(res.mime) ? res.mime : "image/gif";
+                                } else if (res.file != null) {
+                                    try (InputStream in = new FileInputStream(res.file)) {
+                                        ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                        if (ok) {
+                                            finalMime = sniffed[0] != null ? sniffed[0]
+                                                    : (!TextUtils.isEmpty(res.mime) ? res.mime : "image/gif");
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok && dragBitmap != null && !dragBitmap.isRecycled()) {
+                            boolean hasAlpha = dragBitmap.hasAlpha();
+                            if (hasAlpha) {
+                                ok = dragBitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                                finalMime = "image/png";
+                            } else {
+                                ok = dragBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out);
+                                finalMime = "image/jpeg";
+                            }
+                            out.flush();
+                        }
+                        if (!ok && workerPfd != null) {
+                            try (InputStream in = new FileInputStream(workerPfd.getFileDescriptor())) {
+                                ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                if (ok && sniffed[0] != null) {
+                                    finalMime = sniffed[0];
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable throwable) {
+                Log.w(TAG, "async staging failed for " + workerName, throwable);
+                ok = false;
+            } finally {
+                if (output != null) {
+                    try {
+                        output.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (workerPfd != null) {
+                    try {
+                        workerPfd.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            commitStaging(workerCtx, workerName, ok, finalMime);
+            Log.i(TAG, "async stage finished name=" + workerName + " ok=" + ok + " mime=" + finalMime);
+        });
+        return new StagedRef(name, cleanUri, tentativeMime);
+    }
+
     private static OutputStream openSystemUiOutput(Context context, Uri target) {
         if (context == null || target == null) return null;
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -8236,6 +9581,8 @@ public final class Bridge {
             suffix = ".heic";
         } else if (lowerMime.contains("heif")) {
             suffix = ".heif";
+        } else if (lowerMime.contains("avif")) {
+            suffix = ".avif";
         } else if (name != null && name.contains(".")) {
             suffix = name.substring(name.lastIndexOf('.'));
         }
@@ -8426,6 +9773,7 @@ public final class Bridge {
             if (lower.endsWith(".bmp")) return "image/bmp";
             if (lower.endsWith(".heic")) return "image/heic";
             if (lower.endsWith(".heif")) return "image/heif";
+            if (lower.endsWith(".avif")) return "image/avif";
             int dot = lower.lastIndexOf('.');
             if (dot >= 0) {
                 String ext = lower.substring(dot + 1);
@@ -8506,23 +9854,7 @@ public final class Bridge {
     }
 
     private static String detectImageMime(byte[] data) {
-        if (data == null || data.length < 12) {
-            return null;
-        }
-        if ((data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
-            return "image/png";
-        }
-        if ((data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8) {
-            return "image/jpeg";
-        }
-        if (data[0] == 'G' && data[1] == 'I' && data[2] == 'F') {
-            return "image/gif";
-        }
-        if (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
-            return "image/webp";
-        }
-        return null;
+        return data == null ? null : CaptureTiming.detectImageMimeFromMagic(data, data.length);
     }
 
     private static byte[] compressJpeg(Bitmap bitmap, int maxDimension, int maxBytes) {
@@ -8545,6 +9877,126 @@ public final class Bridge {
             }
         }
         return null;
+    }
+
+    private static final int MAX_SHOW_PREVIEW_DIM = 360;
+    private static final int MAX_SHOW_PREVIEW_BYTES = 48 * 1024;
+    private static final int MAX_SHOW_TEXT_CHARS = 32 * 1024;
+    private static final int MAX_SHOW_IMAGE_URL_CHARS = 8 * 1024;
+    private static final int MAX_SHOW_PARCEL_BYTES = 128 * 1024;
+
+    private static String truncateTextForBroadcast(String text, int maxChars) {
+        if (text == null || text.length() <= maxChars) {
+            return text;
+        }
+        int end = maxChars;
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {
+            end--;
+        }
+        Log.w(TAG, "truncated oversized text from " + text.length() + " to " + end + " chars");
+        return text.substring(0, end);
+    }
+
+    private static byte[] compressPreviewForBroadcast(Bitmap bitmap, int maxDimension, int maxBytes) {
+        if (bitmap == null || bitmap.isRecycled()) {
+            return null;
+        }
+        Bitmap software = toSoftwareBitmap(bitmap);
+        if (software == null || software.isRecycled()) {
+            return null;
+        }
+        boolean ownsSoftware = (software != bitmap);
+        int[] dims = new int[]{maxDimension, 240, 160};
+        int[] qualities = new int[]{80, 60, 40};
+        try {
+            for (int dim : dims) {
+                if (dim <= 0 || dim > maxDimension) {
+                    continue;
+                }
+                Bitmap scaled = scaleDown(software, dim);
+                if (scaled == null || scaled.isRecycled()) {
+                    continue;
+                }
+                boolean ownsScaled = (scaled != software);
+                try {
+                    Bitmap.CompressFormat format = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            && scaled.hasAlpha())
+                            ? Bitmap.CompressFormat.WEBP_LOSSY
+                            : Bitmap.CompressFormat.JPEG;
+                    for (int quality : qualities) {
+                        try {
+                            ByteArrayOutputStream output = new ByteArrayOutputStream();
+                            if (scaled.compress(format, quality, output)) {
+                                byte[] data = output.toByteArray();
+                                if (data.length > 0 && data.length <= maxBytes) {
+                                    return data;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                } finally {
+                    if (ownsScaled && !scaled.isRecycled()) {
+                        scaled.recycle();
+                    }
+                }
+            }
+        } finally {
+            if (ownsSoftware && !software.isRecycled()) {
+                software.recycle();
+            }
+        }
+        return null;
+    }
+
+    private static int measureIntentParcelSize(Intent intent) {
+        Parcel parcel = Parcel.obtain();
+        try {
+            intent.writeToParcel(parcel, 0);
+            return parcel.dataSize();
+        } catch (Throwable ignored) {
+            return -1;
+        } finally {
+            parcel.recycle();
+        }
+    }
+
+    private static int enforceBroadcastParcelBudget(Intent broadcast, int maxBytes) {
+        int size = measureIntentParcelSize(broadcast);
+        if (size >= 0 && size <= maxBytes) {
+            return size;
+        }
+        Log.w(TAG, "ACTION_SHOW parcel over budget (" + size + "B > " + maxBytes + "B), stripping preview");
+        broadcast.removeExtra("viewBitmapBytes");
+        broadcast.removeExtra("viewBitmap");
+        size = measureIntentParcelSize(broadcast);
+        if (size >= 0 && size <= maxBytes) {
+            return size;
+        }
+        if (broadcast.hasExtra("imageUrl")) {
+            broadcast.removeExtra("imageUrl");
+            size = measureIntentParcelSize(broadcast);
+            if (size >= 0 && size <= maxBytes) {
+                return size;
+            }
+        }
+        String text = broadcast.getStringExtra("viewContent");
+        if (text != null && text.length() > 8 * 1024) {
+            broadcast.putExtra("viewContent", truncateTextForBroadcast(text, 8 * 1024));
+            size = measureIntentParcelSize(broadcast);
+            if (size >= 0 && size <= maxBytes) {
+                return size;
+            }
+        }
+        if (broadcast.hasExtra("viewContent")) {
+            broadcast.removeExtra("viewContent");
+            size = measureIntentParcelSize(broadcast);
+            if (size >= 0 && size <= maxBytes) {
+                return size;
+            }
+        }
+        Log.e(TAG, "ACTION_SHOW parcel still exceeds budget (" + size + "B), dropping broadcast");
+        return -1;
     }
 
     public static int getPhysicalScreenHeight(Context context) {
@@ -8586,7 +10038,7 @@ public final class Bridge {
             Log.w(TAG, "forward skipped: no context");
             return;
         }
-        String text = payload.getString("viewContent");
+        String text = truncateTextForBroadcast(payload.getString("viewContent"), MAX_SHOW_TEXT_CHARS);
         Object bitmap = payload.getParcelable("viewBitmap");
         Object filePfd = payload.getParcelable("filePfd");
         String source = tokenString(content);
@@ -8595,7 +10047,9 @@ public final class Bridge {
             intent.putExtra("viewContent", text);
         }
         String imageUrl = payload.getString("imageUrl");
-        if (!TextUtils.isEmpty(imageUrl)) {
+        if (!TextUtils.isEmpty(imageUrl)
+                && imageUrl.length() <= MAX_SHOW_IMAGE_URL_CHARS
+                && (imageUrl.startsWith("http://") || imageUrl.startsWith("https://"))) {
             intent.putExtra("imageUrl", imageUrl);
         }
         String coordinate = payload.getString("coordinate");
@@ -8642,6 +10096,7 @@ public final class Bridge {
             Log.i(TAG, "animated source detected, forwarding original bytes"
                     + " (was mime=" + lowerSourceMime + ")");
         }
+        boolean stagingPending = false;
         boolean preferPngForGif = sourceIsGif && dragBitmap != null && !animatedOriginal;
         if (prepareDrag) {
             if (sDragStartedGeneration == sGestureGeneration) {
@@ -8651,74 +10106,35 @@ public final class Bridge {
             }
             sDragStartedGeneration = sGestureGeneration;
             sMainHandler.removeCallbacks(sCustomLongPressRunnable);
-            // A URI owned by the source app (Weibo's own provider, a photo-picker
-            // grant, ...) is opaque to the drop target. Re-stage it so every drag
-            // we start carries a URI this app can describe.
-            if (imageCacheName == null && imageContentUri != null
-                    && !isPortalUri(imageContentUri) && context != null) {
-                String restaged = copyUriToPortal(context, imageContentUri, payload);
-                if (restaged != null) {
-                    imageCacheName = restaged;
-                    imageContentUri = null;
-                }
-            }
-            if (imageCacheName == null && imageContentUri == null
-                    && filePfd instanceof ParcelFileDescriptor && !preferPngForGif) {
-                imageCacheName = copyPfdToPortal(context, (ParcelFileDescriptor) filePfd, payload);
-            }
-            String animatedPath = payload.getString("animatedSourcePath");
-            if (imageCacheName == null && imageContentUri == null
-                    && !TextUtils.isEmpty(animatedPath)) {
-                // The extractor only had a bitmap, but preExtract() located the real
-                // animated file behind the view. Stage those bytes; the bitmap stays
-                // as the drag shadow.
-                ParcelFileDescriptor animatedPfd = null;
-                try {
-                    animatedPfd = ParcelFileDescriptor.open(
-                            new java.io.File(animatedPath), ParcelFileDescriptor.MODE_READ_ONLY);
-                    imageCacheName = copyPfdToPortal(context, animatedPfd, payload);
-                    if (imageCacheName != null) {
-                        imageMimeType = "image/gif";
-                    }
-                } catch (Throwable throwable) {
-                    Log.w(TAG, "stage animated source failed: " + animatedPath, throwable);
-                } finally {
-                    try {
-                        if (animatedPfd != null) {
-                            animatedPfd.close();
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-            if (imageCacheName == null && imageContentUri == null && dragBitmap != null) {
-                // Stage full-resolution bitmap into PortalFileProvider as lossless PNG
-                imageCacheName = copyBitmapToPortal(context, dragBitmap);
-                imageMimeType = "image/png";
-            }
-            if (imageCacheName == null && imageContentUri == null
-                    && filePfd instanceof ParcelFileDescriptor) {
-                // Staging a bitmap failed; preserve the original file rather than dropping it.
-                imageCacheName = copyPfdToPortal(context, (ParcelFileDescriptor) filePfd, payload);
-            }
-            if (imageCacheName == null && imageContentUri == null
-                    && (dragBitmap != null || filePfd instanceof ParcelFileDescriptor)) {
-                if (requestGrantAndRetry(context)) {
-                    if (dragBitmap != null && (! (filePfd instanceof ParcelFileDescriptor) || preferPngForGif)) {
-                        imageCacheName = copyBitmapToPortal(context, dragBitmap);
-                        if (imageCacheName != null) {
-                            imageMimeType = "image/png";
-                        }
-                    }
-                    if (imageCacheName == null && filePfd instanceof ParcelFileDescriptor) {
-                        imageCacheName = copyPfdToPortal(context, (ParcelFileDescriptor) filePfd, payload);
-                    }
-                    if (imageCacheName == null && dragBitmap != null) {
-                        imageCacheName = copyBitmapToPortal(context, dragBitmap);
-                        if (imageCacheName != null) {
-                            imageMimeType = "image/png";
-                        }
-                    }
+            boolean needsAsyncStaging = (imageCacheName == null
+                    && (imageContentUri == null || !isPortalUri(imageContentUri)))
+                    && (filePfd instanceof ParcelFileDescriptor
+                            || (imageContentUri != null && !isPortalUri(imageContentUri))
+                            || !TextUtils.isEmpty(payload.getString("animatedSourcePath"))
+                            || payload.getInt("animatedHintId", 0) > 0
+                            || dragBitmap != null);
+            if (needsAsyncStaging) {
+                ParcelFileDescriptor pfdObj = filePfd instanceof ParcelFileDescriptor
+                        ? (ParcelFileDescriptor) filePfd : null;
+                Uri extUri = (imageContentUri != null && !isPortalUri(imageContentUri))
+                        ? imageContentUri : null;
+                StagedRef staged = scheduleAsyncStaging(
+                        context,
+                        payload,
+                        pfdObj,
+                        extUri,
+                        sourceName,
+                        imageMimeType,
+                        payload.getString("animatedSourcePath"),
+                        payload.getInt("animatedHintId", 0),
+                        dragBitmap,
+                        preferPngForGif,
+                        animatedOriginal);
+                if (staged != null) {
+                    imageCacheName = staged.cacheName;
+                    imageContentUri = staged.cleanUri;
+                    imageMimeType = staged.tentativeMime;
+                    stagingPending = true;
                 }
             }
             if (imageCacheName != null) {
@@ -8729,6 +10145,9 @@ public final class Bridge {
                     imageContentUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(imageCacheName));
                 }
             }
+        }
+        if (stagingPending) {
+            intent.putExtra("stagingPending", true);
         }
         if (imageCacheName != null) {
             if (imageContentUri == null) {
@@ -8743,7 +10162,12 @@ public final class Bridge {
             payload.putString("stagedImageUri", imageContentUri.toString());
             intent.putExtra("imageCacheName", imageCacheName);
             intent.putExtra("imageUri", imageContentUri.toString());
-            intent.putExtra("imageFileName", payload.getString("fileName", imageCacheName));
+            String sourceFileName = payload.getString("fileName");
+            String effectiveFileName = (TextUtils.isEmpty(sourceFileName)
+                    || imageCacheName.startsWith(sourceFileName + "."))
+                    ? imageCacheName
+                    : sourceFileName;
+            intent.putExtra("imageFileName", effectiveFileName);
             // The staged file extension is authoritative: a bitmap fallback is always
             // .png even when the source was image/gif, and a .bin file must never be
             // advertised as image/*.
@@ -8770,10 +10194,11 @@ public final class Bridge {
             Log.i(TAG, "staged image uri=" + imageContentUri);
         }
         if (dragBitmap != null) {
-            // Preview thumbnail for UI and drag shadow (small so Intent parcel doesn't exceed 1MB)
-            Bitmap preview = scaleDown(dragBitmap, 360);
-            if (preview != null) {
-                intent.putExtra("viewBitmap", preview);
+            // Compressed thumbnail for UI/QR scan only (never send raw Bitmap over broadcast Parcel)
+            byte[] previewBytes = compressPreviewForBroadcast(
+                    dragBitmap, MAX_SHOW_PREVIEW_DIM, MAX_SHOW_PREVIEW_BYTES);
+            if (previewBytes != null && previewBytes.length > 0) {
+                intent.putExtra("viewBitmapBytes", previewBytes);
             }
         }
         intent.putExtra("catchType", payload.getInt("catchType", 0));
@@ -8795,10 +10220,16 @@ public final class Bridge {
             Intent sysUiBroadcast = new Intent("com.github.leaf.hyperportal.SHOW");
             sysUiBroadcast.putExtras(intent);
             sysUiBroadcast.removeExtra("filePfd");
+            sysUiBroadcast.removeExtra("viewBitmap");
             sysUiBroadcast.setPackage("com.android.systemui");
             sysUiBroadcast.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
-            context.sendBroadcast(sysUiBroadcast);
-            Log.i(TAG, "forward SHOW broadcast sent to SystemUI");
+            int parcelSize = enforceBroadcastParcelBudget(sysUiBroadcast, MAX_SHOW_PARCEL_BYTES);
+            if (parcelSize < 0) {
+                Log.w(TAG, "forward SHOW broadcast skipped: parcel exceeds budget");
+            } else {
+                context.sendBroadcast(sysUiBroadcast);
+                Log.i(TAG, "forward SHOW broadcast sent to SystemUI parcel=" + parcelSize + "B");
+            }
         } catch (Throwable throwable) {
             Log.w(TAG, "forward SHOW broadcast to SystemUI failed", throwable);
         }
@@ -8871,6 +10302,7 @@ public final class Bridge {
     }
 
     private static void updateSystemShadow(boolean square) {
+        if (square && "top".equals(sTriggerPosition)) return;
         View view = sActiveDragView;
         if (view == null || !view.isAttachedToWindow() || sActiveShadowSquare == square) {
             return;
@@ -8897,7 +10329,12 @@ public final class Bridge {
         }
         float density = view.getResources().getDisplayMetrics().density;
         float radius = Math.max(8f, sTouchSlopDp * density);
-        boolean dim = Math.hypot(screenX - sDragOriginX, screenY - sDragOriginY) < radius;
+        boolean insideCircle = Math.hypot(screenX - sDragOriginX, screenY - sDragOriginY) < radius;
+        if (!insideCircle) {
+            sLeftDragCircle = true;
+        }
+        boolean dim = CaptureTiming.shouldDimShadow(
+                sImmediateDragShadow, sLeftDragCircle, insideCircle);
         if (dim == sShadowDim) {
             return;
         }
@@ -9016,7 +10453,7 @@ public final class Bridge {
             if (TextUtils.isEmpty(text) && bitmap == null && imageUri == null) {
                 return false;
             }
-            if (!sMovedSinceDown) {
+            if (!CaptureTiming.shouldStartDragImmediately(sImmediateDragShadow, sMovedSinceDown)) {
                 Log.i(TAG, "system drag skipped: stationary long press");
                 return false;
             }
@@ -9025,13 +10462,12 @@ public final class Bridge {
             cancelAppLongPress(target);
 
             if (imageUri == null && bitmap != null && context != null) {
-                String name = copyBitmapToPortal(context, bitmap);
-                if (name == null && requestGrantAndRetry(context)) {
-                    name = copyBitmapToPortal(context, bitmap);
-                }
-                if (name != null) {
-                    imageUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(name));
-                    imageMime = "image/png";
+                StagedRef staged = scheduleAsyncStaging(
+                        context, null, null, null, null, null,
+                        null, 0, bitmap, false, false);
+                if (staged != null) {
+                    imageUri = staged.cleanUri;
+                    imageMime = staged.tentativeMime;
                 }
             }
 
@@ -9117,6 +10553,13 @@ public final class Bridge {
                             if (sDragStartX < 0f) {
                                 sDragStartX = sDownRawX > 0 ? sDownRawX : screenX;
                             }
+                            if ("top".equals(sTriggerPosition)) {
+                                // The native island owns its own entry/expanded geometry.
+                                // Keep the original shadow and full drag lifecycle.
+                                updateSystemShadow(false);
+                                notifyPortalDragState(v.getContext(), 1, screenX, screenY);
+                                return true;
+                            }
                             boolean isRight = "right".equals(sTriggerPosition);
                             float enterFactor = sTriggerThreshold > 0f ? sTriggerThreshold : 0.76f;
                             float exitFactor = Math.max(0.40f, enterFactor - 0.06f);
@@ -9178,6 +10621,12 @@ public final class Bridge {
                         if (action == DragEvent.ACTION_DRAG_ENDED) {
                             sDragStartY = -1f;
                             sDragStartX = -1f;
+                            if (sPendingSelectionCleanup120 != null) {
+                                sMainHandler.removeCallbacks(sPendingSelectionCleanup120);
+                            }
+                            if (sPendingSelectionCleanup350 != null) {
+                                sMainHandler.removeCallbacks(sPendingSelectionCleanup350);
+                            }
                             dismissTextSelectionUi(v);
                             cancelShadowMorphAnimator();
                             sShadowMorphProgress = 0f;
@@ -9206,6 +10655,7 @@ public final class Bridge {
             sActiveShadowSquare = false;
             sShadowMorphProgress = 0f;
             sShadowDim = false;
+            sLeftDragCircle = !sImmediateDragShadow || sMovedSinceDown;
             cancelShadowMorphAnimator();
             boolean started = target.startDragAndDrop(clip, shadow, null,
                     View.DRAG_FLAG_GLOBAL | View.DRAG_FLAG_GLOBAL_URI_READ | View.DRAG_FLAG_GLOBAL_URI_WRITE);
@@ -9216,15 +10666,23 @@ public final class Bridge {
             // in a separate overlay window until the process is killed.
             dismissTextSelectionUi(target);
             clearWebViewSelection(target);
+            if (sPendingSelectionCleanup120 != null) {
+                sMainHandler.removeCallbacks(sPendingSelectionCleanup120);
+            }
+            if (sPendingSelectionCleanup350 != null) {
+                sMainHandler.removeCallbacks(sPendingSelectionCleanup350);
+            }
             final View cleanupRoot = target;
-            sMainHandler.postDelayed(() -> {
+            sPendingSelectionCleanup120 = () -> {
                 dismissTextSelectionUi(cleanupRoot);
                 clearWebViewSelection(cleanupRoot);
-            }, 120);
-            sMainHandler.postDelayed(() -> {
+            };
+            sPendingSelectionCleanup350 = () -> {
                 dismissTextSelectionUi(cleanupRoot);
                 clearWebViewSelection(cleanupRoot);
-            }, 350);
+            };
+            sMainHandler.postDelayed(sPendingSelectionCleanup120, 120);
+            sMainHandler.postDelayed(sPendingSelectionCleanup350, 350);
             if (!started) {
                 sActiveDragView = null;
                 sActiveDragText = null;
@@ -9618,6 +11076,91 @@ public final class Bridge {
         return "按住说话".equals(label);
     }
 
+    private static volatile boolean sTouchTargetFieldsResolved;
+    private static Field sFirstTouchTargetField;
+    private static Field sTouchTargetChildField;
+
+    private static View nextTouchTargetChild(ViewGroup group) {
+        if (!sTouchTargetFieldsResolved) {
+            synchronized (Bridge.class) {
+                if (!sTouchTargetFieldsResolved) {
+                    sFirstTouchTargetField = findFieldOrNull(ViewGroup.class, "mFirstTouchTarget");
+                    if (sFirstTouchTargetField != null) {
+                        sFirstTouchTargetField.setAccessible(true);
+                    }
+                    try {
+                        Class<?> ttClass = Class.forName("android.view.ViewGroup$TouchTarget");
+                        sTouchTargetChildField = findFieldOrNull(ttClass, "child");
+                        if (sTouchTargetChildField != null) {
+                            sTouchTargetChildField.setAccessible(true);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    sTouchTargetFieldsResolved = true;
+                }
+            }
+        }
+        if (sFirstTouchTargetField == null) {
+            return null;
+        }
+        try {
+            Object target = sFirstTouchTargetField.get(group);
+            if (target == null) {
+                return null;
+            }
+            if (sTouchTargetChildField == null) {
+                Field f = findFieldOrNull(target.getClass(), "child");
+                if (f != null) {
+                    f.setAccessible(true);
+                    sTouchTargetChildField = f;
+                }
+            }
+            if (sTouchTargetChildField == null) {
+                return null;
+            }
+            Object child = sTouchTargetChildField.get(target);
+            return child instanceof View ? (View) child : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Walks Android's populated mFirstTouchTarget dispatch chain first (O(depth), skipping sibling subtrees
+     * and non-consuming transparent overlays), then finishes with a single-branch deep drilldown if needed.
+     */
+    private static View resolveTouchChainFast(View root, float rawX, float rawY) {
+        if (root == null || root.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        View cur = root;
+        int steps = 0;
+        while (cur instanceof ViewGroup && steps++ < 32) {
+            if (cur.getVisibility() != View.VISIBLE || isPassthroughOverlay(cur)) {
+                break;
+            }
+            View next = nextTouchTargetChild((ViewGroup) cur);
+            if (next == null || next.getVisibility() != View.VISIBLE
+                    || !isRenderedOnScreen(next) || isPassthroughOverlay(next)) {
+                break;
+            }
+            if (!rectContainsPoint(next, rawX, rawY, 12)) {
+                break;
+            }
+            cur = next;
+        }
+        if (cur != root) {
+            if (cur instanceof ViewGroup && !isWebViewLike(cur)) {
+                View deep = findDeepTouchView(cur, rawX, rawY);
+                if (deep != null && !isPassthroughOverlay(deep)) {
+                    return deep;
+                }
+            }
+            return cur;
+        }
+        return findDeepTouchView(root, rawX, rawY);
+    }
+
     private static View findDeepTouchView(View root, float rawX, float rawY) {
         return findDeepTouchView(root, rawX, rawY, false);
     }
@@ -9675,7 +11218,6 @@ public final class Bridge {
 
     private static View findDeepChildInGroup(ViewGroup group, float rawX, float rawY, boolean skipCompose) {
         int count = group.getChildCount();
-        int[] location = new int[2];
         for (int i = count - 1; i >= 0; i--) {
             View child = group.getChildAt(i);
             if (child == null || child.getVisibility() != View.VISIBLE
@@ -9694,7 +11236,7 @@ public final class Bridge {
                 }
                 continue;
             }
-            child.getLocationOnScreen(location);
+            int[] location = screenLoc(child);
             int left = location[0];
             int top = location[1];
             int right = left + child.getWidth();
@@ -9744,23 +11286,56 @@ public final class Bridge {
             return;
         }
         try {
-            List<View> roots = new ArrayList<>();
+            List<TextView> candidates = new ArrayList<>();
+            View cur = rootOrTarget;
+            for (int up = 0; cur != null && up < 5; up++) {
+                if (cur instanceof TextView && !candidates.contains(cur)
+                        && isTextViewSelectionOrFocus((TextView) cur)) {
+                    candidates.add((TextView) cur);
+                }
+                ViewParent p = cur.getParent();
+                cur = p instanceof View ? (View) p : null;
+            }
             View root = rootOrTarget.getRootView();
-            if (root != null && !roots.contains(root)) {
+            if (root != null) {
+                View focused = root.findFocus();
+                if (focused instanceof TextView && !candidates.contains(focused)) {
+                    candidates.add((TextView) focused);
+                }
+            }
+            View lastTouch = sLastTouchView;
+            if (lastTouch instanceof TextView && !candidates.contains(lastTouch)
+                    && isTextViewSelectionOrFocus((TextView) lastTouch)) {
+                candidates.add((TextView) lastTouch);
+            }
+            collectSelectedTextViews(rootOrTarget, candidates, 0);
+
+            boolean dismissed = false;
+            for (TextView textView : candidates) {
+                dismissTextSelectionUi(textView);
+                dismissed = true;
+            }
+            if (dismissed) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (sLastGlobalSelectionWalkGen == sGestureGeneration
+                    && now - sLastGlobalSelectionWalkAt < 100L) {
+                return;
+            }
+            sLastGlobalSelectionWalkGen = sGestureGeneration;
+            sLastGlobalSelectionWalkAt = now;
+            // Selection handles can live in a sibling or PopupWindow owned by another
+            // ViewRootImpl. Walk all roots only when local focus/target lookup found none.
+            List<View> roots = new ArrayList<>();
+            if (root != null) {
                 roots.add(root);
             }
-            if (!roots.contains(rootOrTarget)) {
-                roots.add(rootOrTarget);
-            }
-            // Selection handles can live in a PopupWindow owned by another
-            // ViewRootImpl.  Walk all roots in this process, not just the app's
-            // main decor view.
             for (View globalRoot : getGlobalRootViews()) {
                 if (globalRoot != null && !roots.contains(globalRoot)) {
                     roots.add(globalRoot);
                 }
             }
-            List<TextView> candidates = new ArrayList<>();
             for (View candidateRoot : roots) {
                 collectSelectedTextViews(candidateRoot, candidates, 0);
             }
@@ -9772,18 +11347,46 @@ public final class Bridge {
         }
     }
 
+    private static volatile boolean sWmgResolved;
+    private static Object sWmgInstance;
+    private static Field sWmgViewsField;
+
+    private static boolean isTextViewSelectionOrFocus(TextView tv) {
+        if (tv == null) return false;
+        try {
+            if (tv.hasSelection()) return true;
+        } catch (Throwable ignored) {
+        }
+        return tv.isFocused() || hasTextActionMode(tv);
+    }
+
     private static List<View> getGlobalRootViews() {
         List<View> roots = new ArrayList<>();
         try {
-            Class<?> globalClass = Class.forName("android.view.WindowManagerGlobal");
-            Object global = globalClass.getMethod("getInstance").invoke(null);
-            Field viewsField = globalClass.getDeclaredField("mViews");
-            viewsField.setAccessible(true);
-            Object value = viewsField.get(global);
+            if (!sWmgResolved) {
+                synchronized (Bridge.class) {
+                    if (!sWmgResolved) {
+                        Class<?> globalClass = Class.forName("android.view.WindowManagerGlobal");
+                        sWmgInstance = globalClass.getMethod("getInstance").invoke(null);
+                        Field viewsField = globalClass.getDeclaredField("mViews");
+                        viewsField.setAccessible(true);
+                        sWmgViewsField = viewsField;
+                        sWmgResolved = true;
+                    }
+                }
+            }
+            Object value = (sWmgInstance != null && sWmgViewsField != null)
+                    ? sWmgViewsField.get(sWmgInstance) : null;
             if (value instanceof List) {
                 for (Object item : (List<?>) value) {
                     if (item instanceof View) {
                         roots.add((View) item);
+                    }
+                }
+            } else if (value instanceof View[]) {
+                for (View item : (View[]) value) {
+                    if (item != null) {
+                        roots.add(item);
                     }
                 }
             }
@@ -10645,6 +12248,16 @@ public final class Bridge {
 
     private static void rememberContext(Context context) {
         if (context != null) {
+            if (sMyPackageName == null) {
+                try {
+                    String pkg = context.getPackageName();
+                    if (pkg != null) {
+                        sMyPackageName = pkg;
+                        sPackageBlacklisted = sBlacklist.contains(pkg);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             WeakReference<Context> previous = sContextRef;
             if (previous == null || previous.get() != context) {
                 sContextRef = new WeakReference<>(context);
@@ -10675,9 +12288,13 @@ public final class Bridge {
     }
 
     private static Method findMethod(Class<?> type, String name) {
-        if (type == null) return null;
-        Map<String, Method> cached = sNoArgMethodCache.get(type);
-        if (cached != null && cached.containsKey(name)) return cached.get(name);
+        if (type == null || name == null) return null;
+        synchronized (sNoArgMethodCache) {
+            Map<String, Method> cached = sNoArgMethodCache.get(type);
+            if (cached != null && cached.containsKey(name)) {
+                return cached.get(name);
+            }
+        }
         // Every caller requests a zero-argument getter/action. Enumerating
         // View's entire method table for each absent Compose getter allocates
         // hundreds of Method objects per class, even on a native-only screen.
@@ -10686,16 +12303,20 @@ public final class Bridge {
         while (cursor != null) {
             try {
                 result = cursor.getDeclaredMethod(name);
+                result.setAccessible(true);
                 break;
             } catch (NoSuchMethodException ignored) {
                 cursor = cursor.getSuperclass();
             }
         }
-        if (cached == null) {
-            cached = new java.util.HashMap<>();
-            sNoArgMethodCache.put(type, cached);
+        synchronized (sNoArgMethodCache) {
+            Map<String, Method> cached = sNoArgMethodCache.get(type);
+            if (cached == null) {
+                cached = new java.util.HashMap<>();
+                sNoArgMethodCache.put(type, cached);
+            }
+            cached.put(name, result);
         }
-        cached.put(name, result);
         return result;
     }
 

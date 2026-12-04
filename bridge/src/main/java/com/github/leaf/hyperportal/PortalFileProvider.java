@@ -45,14 +45,25 @@ public class PortalFileProvider extends ContentProvider {
             HyperPortalPreferences.Config cfg = HyperPortalPreferences.INSTANCE.getConfig(ctx);
             Bundle bundle = new Bundle();
             bundle.putBoolean("master_switch", cfg.getMasterSwitch());
+            bundle.putBoolean(HyperPortalPreferences.KEY_DRAG_GLOW_ENABLED, cfg.getDragGlowEnabled());
             bundle.putBoolean("landscape_trigger", cfg.getLandscapeTrigger());
             bundle.putInt("edge_scroll_margin", cfg.getEdgeScrollMargin());
             bundle.putInt("long_press_duration", cfg.getLongPressDuration());
+            bundle.putBoolean("transfer_dock_island", cfg.getTransferDockIsland());
             bundle.putInt("touch_slop", cfg.getTouchSlop());
+            bundle.putBoolean(
+                    HyperPortalPreferences.KEY_IMMEDIATE_DRAG_SHADOW,
+                    cfg.getImmediateDragShadow()
+            );
+            bundle.putBoolean(
+                    HyperPortalPreferences.KEY_LONG_PRESS_HAPTIC,
+                    cfg.getLongPressHaptic()
+            );
             bundle.putBoolean("same_window_guard", cfg.getSameWindowGuard());
             bundle.putBoolean("coloros_consume_anim", cfg.getColorosConsumeAnim());
             bundle.putInt("trigger_threshold", cfg.getTriggerThreshold());
             bundle.putString("trigger_position", cfg.getTriggerPosition());
+            bundle.putInt(HyperPortalPreferences.KEY_ISLAND_HOVER_DURATION, cfg.getIslandHoverDuration());
             bundle.putStringArrayList("gesture_blacklist", new ArrayList<>(cfg.getBlacklist()));
             bundle.putInt("target_limit", cfg.getTargetLimit());
             bundle.putStringArrayList("target_pinned", new ArrayList<>(cfg.getPinnedTargetKeys()));

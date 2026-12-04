@@ -7,7 +7,6 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -56,6 +55,7 @@ public class TransferDockCapsuleView extends FrameLayout {
             new PathInterpolator(0.3f, 0.0f, 0.1f, 1.0f);
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private volatile int mPreviewGeneration;
     private final float mDensity;
 
     private View mBgView;
@@ -176,6 +176,13 @@ public class TransferDockCapsuleView extends FrameLayout {
 
     @Override
     protected void onDetachedFromWindow() {
+        mPreviewGeneration++;
+        mHandler.removeCallbacksAndMessages(null);
+        if (mSlideAnimator != null) {
+            mSlideAnimator.removeAllListeners();
+            mSlideAnimator.cancel();
+        }
+        if (mPreviewAnimator != null) mPreviewAnimator.cancel();
         mLocalBlurDrawable = null;
         mBlurSetRadius = null;
         mBlurSetCorner = null;
@@ -289,13 +296,22 @@ public class TransferDockCapsuleView extends FrameLayout {
      */
     public void showSavedItem(TransferDockItem item, int totalCount) {
         mHandler.removeCallbacks(mAutoDismissRunnable);
+        final int generation = ++mPreviewGeneration;
 
         // Setup preview content
         if (item.getType() == TransferDockItem.TYPE_IMAGE && item.getThumbnailPath() != null) {
-            Bitmap bmp = BitmapFactory.decodeFile(item.getThumbnailPath());
-            if (bmp != null) {
-                mStackView.setTopBitmap(bmp, totalCount);
-            }
+            mStackView.setTopBitmap(null, totalCount);
+            TransferDockIo.execute(() -> {
+                if (generation != mPreviewGeneration) return;
+                Bitmap loaded;
+                try { loaded = com.github.leaf.hyperportal.util.BoundedBitmapDecoder.thumbnail(item.getThumbnailPath()); }
+                catch (Throwable ignored) { return; }
+                if (loaded == null) return;
+                mHandler.post(() -> {
+                    if (generation == mPreviewGeneration && isAttachedToWindow()) mStackView.setTopBitmap(loaded, totalCount);
+                    else loaded.recycle();
+                });
+            });
         } else {
             // Text card inside stack
             TextView cardText = new TextView(getContext());

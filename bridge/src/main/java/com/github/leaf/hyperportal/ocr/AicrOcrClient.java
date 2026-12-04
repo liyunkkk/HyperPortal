@@ -64,14 +64,17 @@ public final class AicrOcrClient {
                                              ResultCallback callback) {
         Request request = new Request(context.getApplicationContext(), bitmap, callback);
         boolean accepted = ACTIVE.compareAndSet(false, true);
-        MAIN.post(() -> {
-            if (accepted) {
-                request.bind();
-            } else {
-                request.deliver(null,
-                        new IOException("AICR 正在处理上一张图片，请稍后重试"), false);
+        if (accepted) {
+            try {
+                // PackageManager and service binding must not stall SystemUI input.
+                new Thread(request::bind, "HyperPortal-AicrOcr").start();
+            } catch (Throwable failure) {
+                request.deliver(null, new IOException("无法启动 AICR", failure), true);
             }
-        });
+        } else {
+            MAIN.post(() -> request.deliver(null,
+                    new IOException("AICR 正在处理上一张图片，请稍后重试"), false));
+        }
         return request;
     }
 
@@ -84,7 +87,7 @@ public final class AicrOcrClient {
         private final CountDownLatch connected = new CountDownLatch(1);
         private final long startedAt = SystemClock.elapsedRealtime();
         private volatile IBinder core;
-        private boolean bound;
+        private volatile boolean bound;
         private String stage = "连接服务";
 
         private final ServiceConnection connection = new ServiceConnection() {
@@ -147,6 +150,9 @@ public final class AicrOcrClient {
             } catch (IOException error) {
                 deliver(null, error, true);
                 return;
+            } catch (Throwable error) {
+                deliver(null, new IOException("无法查询 AICR 服务", error), true);
+                return;
             }
             trace("service_checked");
             Intent intent = new Intent("com.xiaomi.aicr.access.AICR_ENGINE")
@@ -164,9 +170,12 @@ public final class AicrOcrClient {
                 deliver(null, error instanceof IOException ? error
                         : new IOException("连接 AICR 失败：" + error.getMessage(), error), true);
                 return;
+            } catch (Throwable error) {
+                deliver(null, new IOException("无法连接 AICR", error), true);
+                return;
             }
             trace("bind_service");
-            new Thread(this::recognize, "HyperPortal-AicrOcr").start();
+            recognize();
         }
 
         private void recognize() {
@@ -230,11 +239,13 @@ public final class AicrOcrClient {
                 failure = error instanceof IOException ? error
                         : new IOException("AICR " + stage + "失败：" + error.getMessage(), error);
                 Log.w(TAG, "failed at " + stage, error);
+            } catch (Throwable error) {
+                failure = new IOException("AICR 图片处理失败", error);
             } finally {
                 if (requestedPlugin && service != null) {
                     try {
                         release(service, address);
-                    } catch (RemoteException | RuntimeException error) {
+                    } catch (Throwable error) {
                         Log.w(TAG, "unable to release AICR connection", error);
                         if (failure == null) {
                             failure = new IOException("AICR 连接未能正常释放，请稍后重试", error);
@@ -262,6 +273,11 @@ public final class AicrOcrClient {
         }
 
         private void deliver(AicrOcrResult result, Exception failure, boolean ownsSlot) {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                Exception postedFailure = failure;
+                MAIN.post(() -> deliver(result, postedFailure, ownsSlot));
+                return;
+            }
             if (bound) {
                 try {
                     context.unbindService(connection);

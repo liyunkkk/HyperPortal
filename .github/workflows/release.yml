@@ -120,6 +120,9 @@ jobs:
       - name: Test Gesture Gate and Build Cache
         run: python3 -m unittest discover -s tests -v
 
+      - name: Test App State and Gestures
+        run: ./gradlew :bridge:testDebugUnitTest --console=plain
+
       - name: Build HyperPortal & AES Hook (R8 Enabled)
         env:
           GRADLE_OPTS: >-

@@ -13,11 +13,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.github.leaf.hyperportal.R
 import com.github.leaf.hyperportal.bigbang.TextSegmenter
 import com.github.leaf.hyperportal.data.HyperPortalPreferences
 import com.github.leaf.hyperportal.ui.component.PortalPageScaffold
@@ -41,6 +43,12 @@ fun SettingsPage(bottomPadding: Dp) {
     var masterSwitch by remember {
         mutableStateOf(HyperPortalPreferences.getConfig(context).masterSwitch)
     }
+    var dragGlowEnabled by remember {
+        mutableStateOf(HyperPortalPreferences.getConfig(context).dragGlowEnabled)
+    }
+    var transferDockIsland by remember {
+        mutableStateOf(HyperPortalPreferences.getConfig(context).transferDockIsland)
+    }
     var landscapeTrigger by remember {
         mutableStateOf(HyperPortalPreferences.getConfig(context).landscapeTrigger)
     }
@@ -53,6 +61,12 @@ fun SettingsPage(bottomPadding: Dp) {
     var touchSlop by remember {
         mutableIntStateOf(HyperPortalPreferences.getConfig(context).touchSlop)
     }
+    var immediateDragShadow by remember {
+        mutableStateOf(HyperPortalPreferences.getConfig(context).immediateDragShadow)
+    }
+    var longPressHaptic by remember {
+        mutableStateOf(HyperPortalPreferences.getConfig(context).longPressHaptic)
+    }
     var sameWindowGuard by remember {
         mutableStateOf(HyperPortalPreferences.getConfig(context).sameWindowGuard)
     }
@@ -64,6 +78,9 @@ fun SettingsPage(bottomPadding: Dp) {
     }
     var triggerPosition by remember {
         mutableStateOf(HyperPortalPreferences.getConfig(context).triggerPosition)
+    }
+    var islandHoverDuration by remember {
+        mutableIntStateOf(HyperPortalPreferences.getConfig(context).islandHoverDuration)
     }
     var blacklist by remember {
         mutableStateOf(HyperPortalPreferences.getConfig(context).blacklist)
@@ -79,14 +96,19 @@ fun SettingsPage(bottomPadding: Dp) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 val config = HyperPortalPreferences.getConfig(context)
                 masterSwitch = config.masterSwitch
+                dragGlowEnabled = config.dragGlowEnabled
+                transferDockIsland = config.transferDockIsland
                 landscapeTrigger = config.landscapeTrigger
                 edgeScrollMargin = config.edgeScrollMargin
                 longPressDuration = config.longPressDuration
                 touchSlop = config.touchSlop
+                immediateDragShadow = config.immediateDragShadow
+                longPressHaptic = config.longPressHaptic
                 sameWindowGuard = config.sameWindowGuard
                 colorosConsumeAnim = config.colorosConsumeAnim
                 triggerThreshold = config.triggerThreshold
                 triggerPosition = config.triggerPosition
+                islandHoverDuration = config.islandHoverDuration
                 blacklist = config.blacklist
                 preloadTextSegmenter = config.preloadTextSegmenter
             }
@@ -109,6 +131,29 @@ fun SettingsPage(bottomPadding: Dp) {
                     onCheckedChange = { checked ->
                         masterSwitch = checked
                         HyperPortalPreferences.setMasterSwitch(context, checked)
+                    },
+                )
+                OverlayDropdownPreference(
+                    title = "中转站方式",
+                    items = listOf("侧边栏", "超级岛"),
+                    selectedIndex = if (transferDockIsland) 1 else 0,
+                    enabled = masterSwitch,
+                    onSelectedIndexChange = { index ->
+                        transferDockIsland = index == 1
+                        HyperPortalPreferences.setTransferDockIsland(context, transferDockIsland)
+                    },
+                )
+                SwitchPreference(
+                    title = stringResource(R.string.drag_glow_title),
+                    summary = stringResource(
+                        if (dragGlowEnabled) R.string.drag_glow_summary_enabled
+                        else R.string.drag_glow_summary_disabled,
+                    ),
+                    checked = dragGlowEnabled,
+                    enabled = masterSwitch,
+                    onCheckedChange = { checked ->
+                        dragGlowEnabled = checked
+                        HyperPortalPreferences.setDragGlowEnabled(context, checked)
                     },
                 )
                 ArrowPreference(
@@ -196,9 +241,39 @@ fun SettingsPage(bottomPadding: Dp) {
                         HyperPortalPreferences.setLongPressDuration(context, rounded)
                     },
                 )
+                SwitchPreference(
+                    title = stringResource(R.string.immediate_drag_shadow_title),
+                    summary = stringResource(
+                        if (immediateDragShadow) R.string.immediate_drag_shadow_summary_enabled
+                        else R.string.immediate_drag_shadow_summary_disabled,
+                    ),
+                    checked = immediateDragShadow,
+                    enabled = masterSwitch,
+                    onCheckedChange = { checked ->
+                        immediateDragShadow = checked
+                        HyperPortalPreferences.setImmediateDragShadow(context, checked)
+                    },
+                )
+                SwitchPreference(
+                    title = stringResource(R.string.long_press_haptic_title),
+                    summary = stringResource(
+                        if (longPressHaptic) R.string.long_press_haptic_summary_enabled
+                        else R.string.long_press_haptic_summary_disabled,
+                    ),
+                    checked = longPressHaptic,
+                    enabled = masterSwitch,
+                    onCheckedChange = { checked ->
+                        longPressHaptic = checked
+                        HyperPortalPreferences.setLongPressHaptic(context, checked)
+                    },
+                )
                 SliderPreference(
                     title = "拖拽半径",
-                    summary = "$touchSlop dp（圆心=长按成立的位置：圈内不出影子；拖出即起拖；拖回圈内松手=取消回弹）",
+                    summary = if (immediateDragShadow) {
+                        "$touchSlop dp（圆心=长按成立的位置：长按后直接出影；原地或拖回圈内松手=取消回弹）"
+                    } else {
+                        "$touchSlop dp（圆心=长按成立的位置：圈内不出影子；拖出即起拖；拖回圈内松手=取消回弹）"
+                    },
                     value = touchSlop.toFloat(),
                     valueRange = 8f..48f,
                     steps = 19, // 8..48 step 2
@@ -222,23 +297,58 @@ fun SettingsPage(bottomPadding: Dp) {
                         HyperPortalPreferences.setEdgeScrollMargin(context, rounded)
                     },
                 )
-                val positionItems = listOf("下侧（底部）", "右侧（边缘）")
-                val selectedPositionIndex = if (triggerPosition == HyperPortalPreferences.POSITION_RIGHT) 1 else 0
+                val positionItems = listOf("下侧（底部）", "右侧（边缘）", "顶部（超级岛）")
+                val selectedPositionIndex = when (triggerPosition) {
+                    HyperPortalPreferences.POSITION_RIGHT -> 1
+                    HyperPortalPreferences.POSITION_TOP -> 2
+                    else -> 0
+                }
                 val isRight = triggerPosition == HyperPortalPreferences.POSITION_RIGHT
+                val isTop = triggerPosition == HyperPortalPreferences.POSITION_TOP
 
                 OverlayDropdownPreference(
                     title = "触发位置",
-                    summary = if (isRight) "手指拖至屏幕右侧边缘触发倾斜与应用列表" else "手指拖至屏幕底部触发倾斜与应用列表",
+                    summary = when {
+                        isTop -> "拖到超级岛并稍作停留展开应用条，停在两端可滚动；需要系统原生超级岛支持"
+                        isRight -> "手指拖至屏幕右侧边缘触发倾斜与应用列表"
+                        else -> "手指拖至屏幕底部触发倾斜与应用列表"
+                    },
                     items = positionItems,
                     selectedIndex = selectedPositionIndex,
                     enabled = masterSwitch,
                     onSelectedIndexChange = { index ->
-                        val newPos = if (index == 1) HyperPortalPreferences.POSITION_RIGHT else HyperPortalPreferences.POSITION_BOTTOM
+                        val newPos = when (index) {
+                            1 -> HyperPortalPreferences.POSITION_RIGHT
+                            2 -> HyperPortalPreferences.POSITION_TOP
+                            else -> HyperPortalPreferences.POSITION_BOTTOM
+                        }
                         triggerPosition = newPos
                         HyperPortalPreferences.setTriggerPosition(context, newPos)
                     },
                 )
-                SliderPreference(
+                if (isTop) SliderPreference(
+                    title = stringResource(R.string.island_hover_duration_title),
+                    summary = stringResource(
+                        if (transferDockIsland) R.string.island_hover_duration_summary_save
+                        else R.string.island_hover_duration_summary,
+                        islandHoverDuration,
+                    ),
+                    value = islandHoverDuration.toFloat(),
+                    valueRange = HyperPortalPreferences.MIN_ISLAND_HOVER_DURATION.toFloat()..
+                        HyperPortalPreferences.MAX_ISLAND_HOVER_DURATION.toFloat(),
+                    steps = (HyperPortalPreferences.MAX_ISLAND_HOVER_DURATION -
+                        HyperPortalPreferences.MIN_ISLAND_HOVER_DURATION) /
+                        HyperPortalPreferences.ISLAND_HOVER_DURATION_STEP - 1,
+                    enabled = masterSwitch,
+                    onValueChange = { raw ->
+                        val rounded = HyperPortalPreferences.normalizeIslandHoverDuration(Math.round(raw))
+                        if (rounded != islandHoverDuration) {
+                            islandHoverDuration = rounded
+                            HyperPortalPreferences.setIslandHoverDuration(context, rounded)
+                        }
+                    },
+                )
+                if (!isTop) SliderPreference(
                     title = if (isRight) "右侧触发阈值" else "下侧触发阈值",
                     summary = if (isRight) {
                         "$triggerThreshold% 屏幕宽度 (手指拖至屏幕右侧 $triggerThreshold% 时触发倾斜与应用列表)"

@@ -127,6 +127,10 @@ public final class PortalSystemModule {
     private static volatile boolean sDragActive;
     private static volatile Object sTask;
     private static volatile SurfaceControl sTaskSurface;
+    private static volatile int sCachedCornerDisplayId = -1;
+    private static volatile int sCachedCornerWidth = -1;
+    private static volatile int sCachedCornerHeight = -1;
+    private static volatile float[] sCachedCornerRadii;
     private static volatile Bitmap sWallpaperBitmap;
     private static volatile SurfaceControl sWallpaperSurface;
     private static volatile float sProgress = 0f;
@@ -833,7 +837,7 @@ public final class PortalSystemModule {
             }
             Object root = getField(wms, "mRoot");
 
-            sTiltAllowed = !isOverlayDragSource(sDragSourcePackage);
+            sTiltAllowed = !"top".equals(sTriggerPosition) && !isOverlayDragSource(sDragSourcePackage);
             Object task = resolveTargetTask(wms, root, windowArg);
             sTask = task;
             if (task != null) {
@@ -1050,7 +1054,7 @@ public final class PortalSystemModule {
     }
 
     private static Object onHandleMotion(XposedInterface.Chain chain) throws Throwable {
-        if (sDragActive && sTaskSurface != null) {
+        if (sDragActive && (sTaskSurface != null || "top".equals(sTriggerPosition))) {
             try {
                 float x = 0f;
                 float y = 0f;
@@ -1079,6 +1083,16 @@ public final class PortalSystemModule {
                     sDragStartX = x;
                 }
 
+                if ("top".equals(sTriggerPosition)) {
+                    // Auxiliary coordinates only: native-window DragEvents own island drops.
+                    // Horizontal motion must survive even at a fixed screen height.
+                    if (Math.hypot(x - sLastNotifiedX, y - sLastNotifiedY) > 12f) {
+                        sLastNotifiedX = x;
+                        sLastNotifiedY = y;
+                        notifyPortalState(1, x, y);
+                    }
+                    return chain.proceed();
+                }
                 boolean isRight = "right".equals(sTriggerPosition);
                 float enterFactor = sTriggerThreshold > 0f ? sTriggerThreshold : 0.76f;
                 float exitFactor = Math.max(0.40f, enterFactor - 0.06f);
@@ -2314,6 +2328,84 @@ public final class PortalSystemModule {
         return Math.round(value * android.content.res.Resources.getSystem().getDisplayMetrics().density);
     }
 
+    private static int readSystemDimenPx(android.content.res.Resources res, String name) {
+        if (res == null) return 0;
+        try {
+            int id = res.getIdentifier(name, "dimen", "android");
+            return id > 0 ? Math.max(0, res.getDimensionPixelSize(id)) : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Resolves physical display corner radii [tl, tr, br, bl] in pixels for the
+     * active display size, preferring Android 12+ Display.getRoundedCorner() and
+     * falling back to framework rounded_corner_radius* dimens.
+     */
+    private static float[] resolveScreenCornerRadii(int width, int height) {
+        Context context = sSystemContext != null ? sSystemContext : obtainSystemContext();
+        int displayId = android.view.Display.DEFAULT_DISPLAY;
+        android.view.Display display = null;
+        if (context != null) {
+            try {
+                android.hardware.display.DisplayManager dm =
+                        context.getSystemService(android.hardware.display.DisplayManager.class);
+                if (dm != null) {
+                    display = dm.getDisplay(displayId);
+                    if (display != null) {
+                        displayId = display.getDisplayId();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        float[] cached = sCachedCornerRadii;
+        if (cached != null
+                && sCachedCornerDisplayId == displayId
+                && sCachedCornerWidth == width
+                && sCachedCornerHeight == height) {
+            return cached;
+        }
+
+        float tl = 0f, tr = 0f, br = 0f, bl = 0f;
+        if (Build.VERSION.SDK_INT >= 31 && display != null) {
+            try {
+                android.view.RoundedCorner cTl = display.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT);
+                android.view.RoundedCorner cTr = display.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_RIGHT);
+                android.view.RoundedCorner cBr = display.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_RIGHT);
+                android.view.RoundedCorner cBl = display.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT);
+                if (cTl != null) tl = Math.max(0, cTl.getRadius());
+                if (cTr != null) tr = Math.max(0, cTr.getRadius());
+                if (cBr != null) br = Math.max(0, cBr.getRadius());
+                if (cBl != null) bl = Math.max(0, cBl.getRadius());
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (tl <= 0f && tr <= 0f && br <= 0f && bl <= 0f) {
+            android.content.res.Resources res = context != null
+                    ? context.getResources()
+                    : android.content.res.Resources.getSystem();
+            int base = readSystemDimenPx(res, "rounded_corner_radius");
+            int top = readSystemDimenPx(res, "rounded_corner_radius_top");
+            int bottom = readSystemDimenPx(res, "rounded_corner_radius_bottom");
+            float topR = top > 0 ? top : base;
+            float bottomR = bottom > 0 ? bottom : base;
+            tl = topR;
+            tr = topR;
+            br = bottomR;
+            bl = bottomR;
+        }
+
+        float[] resolved = new float[]{tl, tr, br, bl};
+        sCachedCornerDisplayId = displayId;
+        sCachedCornerWidth = width;
+        sCachedCornerHeight = height;
+        sCachedCornerRadii = resolved;
+        return resolved;
+    }
+
     private static void applyTaskProgress(float progress) {
         if (!sTiltAllowed) {
             // Overlay-hosted drag (transfer dock / shelf): never touch the task that
@@ -2465,36 +2557,41 @@ public final class PortalSystemModule {
             }
         }
 
-        // 4. Physical screen rounded corners (190px on this hardware display):
-        // Crucial: NO gradual 0 -> 190 transition! The instant tilt is triggered,
+        // 4. Physical screen rounded corners resolved from Display.getRoundedCorner()
+        // (with framework rounded_corner_radius* dimen fallback).
+        // Crucial: NO gradual 0 -> R transition! The instant tilt is triggered,
         // it must immediately be the full physical screen rounded corners.
-        float screenCornerRadius = 190.0f;
-        try {
-            Method setCorner = SurfaceControl.Transaction.class.getMethod(
-                    "setCornerRadius", SurfaceControl.class, float.class);
-            setCorner.invoke(transaction, surface, screenCornerRadius);
-        } catch (Throwable ignored) {
-        }
-
-        try {
-            Method forceCorner = SurfaceControl.Transaction.class.getMethod(
-                "setForceWindowCorner", SurfaceControl.class, boolean.class);
-            forceCorner.invoke(transaction, surface, true);
-        } catch (Throwable ignored) {
-        }
-
-        if (sTask != null) {
+        float[] cornerRadii = resolveScreenCornerRadii(width, height);
+        float tl = cornerRadii[0];
+        float tr = cornerRadii[1];
+        float br = cornerRadii[2];
+        float bl = cornerRadii[3];
+        float screenCornerRadius = Math.max(Math.max(tl, tr), Math.max(bl, br));
+        if (screenCornerRadius > 0f) {
             try {
-                float[] radii = new float[]{
-                    screenCornerRadius, screenCornerRadius, screenCornerRadius, screenCornerRadius,
-                    screenCornerRadius, screenCornerRadius, screenCornerRadius, screenCornerRadius
-                };
-                Class<?> callback = Class.forName("miui.app.IHwuiCornerRadiiCallback");
-                Method update = sTask.getClass().getDeclaredMethod(
-                    "updateMiWindowCornerRadii", float[].class, callback);
-                update.setAccessible(true);
-                update.invoke(sTask, radii, null);
+                Method setCorner = SurfaceControl.Transaction.class.getMethod(
+                        "setCornerRadius", SurfaceControl.class, float.class);
+                setCorner.invoke(transaction, surface, screenCornerRadius);
             } catch (Throwable ignored) {
+            }
+
+            try {
+                Method forceCorner = SurfaceControl.Transaction.class.getMethod(
+                    "setForceWindowCorner", SurfaceControl.class, boolean.class);
+                forceCorner.invoke(transaction, surface, true);
+            } catch (Throwable ignored) {
+            }
+
+            if (sTask != null) {
+                try {
+                    float[] radii = new float[]{tl, tl, tr, tr, br, br, bl, bl};
+                    Class<?> callback = Class.forName("miui.app.IHwuiCornerRadiiCallback");
+                    Method update = sTask.getClass().getDeclaredMethod(
+                        "updateMiWindowCornerRadii", float[].class, callback);
+                    update.setAccessible(true);
+                    update.invoke(sTask, radii, null);
+                } catch (Throwable ignored) {
+                }
             }
         }
 

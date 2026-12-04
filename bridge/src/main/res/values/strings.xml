@@ -1,5 +1,17 @@
 <resources>
     <string name="app_name">HyperPortal</string>
+    <string name="drag_glow_title">拖拽光效</string>
+    <string name="drag_glow_summary_enabled">拖拽时显示底部或右侧光效，适用于侧边栏和超级岛中转站</string>
+    <string name="drag_glow_summary_disabled">光效已关闭，拖拽、应用条和中转站仍可使用</string>
+    <string name="immediate_drag_shadow_title">长按直接出阴影</string>
+    <string name="immediate_drag_shadow_summary_enabled">长按识别成功后立即显示拖拽阴影，无需先拖出拖拽半径</string>
+    <string name="immediate_drag_shadow_summary_disabled">长按识别后需移出拖拽半径才显示阴影（默认，保留应用原生长按菜单）</string>
+    <string name="long_press_haptic_title">长按识别振动反馈</string>
+    <string name="long_press_haptic_summary_enabled">长按识别内容成功时触发微弱振动提示</string>
+    <string name="long_press_haptic_summary_disabled">长按识别成功时不振动</string>
+    <string name="island_hover_duration_title">超级岛悬停时间</string>
+    <string name="island_hover_duration_summary">%1$d 毫秒（拖到提示岛并持续悬停后展开应用条）</string>
+    <string name="island_hover_duration_summary_save">%1$d 毫秒（持续悬停后展开应用条，展开前松手存入中转站）</string>
     <string name="copy_tips">已复制所选文字</string>
     <string name="a_msg_no_words">没有可分词的文字</string>
     <string name="bigbang_overlay_title">文本分词</string>

@@ -1,0 +1,225 @@
+package dev.dragshare.catcher;
+
+public final class CaptureTimingTest {
+
+    public static void main(String[] args) {
+        testAnchorDelayTiming();
+        testViewDriftCheck();
+        testAnchorModeDecisions();
+        testParseRuleRowForPackage();
+        testImmediateShadowAndDimPolicy();
+        testImageMagicSniffing();
+        System.out.println("CaptureTimingTest PASSED");
+    }
+
+    private static void testAnchorDelayTiming() {
+        assertEquals(260, CaptureTiming.computeAnchorDelayMs(400, 400), "default 400/400 delay");
+        assertEquals(260, CaptureTiming.computeAnchorDelayMs(400, 700), "long user duration caps below app 400ms");
+        assertEquals(280, CaptureTiming.computeAnchorDelayMs(500, 600), "500/600 delay");
+        assertEquals(163, CaptureTiming.computeAnchorDelayMs(400, 250), "short 250ms user duration");
+        assertTrue(CaptureTiming.computeAnchorDelayMs(400, 250) < 250, "must fire before 250ms");
+        assertTrue(CaptureTiming.computeAnchorDelayMs(400, 150) < 150, "must fire before 150ms");
+        assertEquals(25, CaptureTiming.computeAnchorDelayMs(50, 400), "tiny timeout fallback");
+        assertEquals(260, CaptureTiming.computeAnchorDelayMs(0, 0), "non-positive defaults to 400/400");
+    }
+
+    private static void testViewDriftCheck() {
+        assertTrue(!CaptureTiming.hasViewDrifted(100, 200, 104, 196, 8), "within drift budget");
+        assertTrue(CaptureTiming.hasViewDrifted(100, 200, 100, 240, 8), "vertical auto-scroll drift");
+        assertTrue(CaptureTiming.hasViewDrifted(100, 200, 120, 200, 8), "horizontal drift");
+    }
+
+    private static void testAnchorModeDecisions() {
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_LIVE,
+                CaptureTiming.decideAnchorMode(false, true, true, true, true, true, true),
+                "no anchor -> USE_LIVE");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_LIVE,
+                CaptureTiming.decideAnchorMode(true, false, false, false, true, false, true),
+                "no anomaly -> USE_LIVE");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_REDIRECTED_ANCHOR,
+                CaptureTiming.decideAnchorMode(true, false, true, false, true, false, true),
+                "same-window menu overlay with intact view -> redirect");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_REDIRECTED_ANCHOR,
+                CaptureTiming.decideAnchorMode(true, true, false, false, true, false, true),
+                "popup/dialog window opened over intact view -> redirect");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_REDIRECTED_ANCHOR,
+                CaptureTiming.decideAnchorMode(true, false, false, true, true, false, true),
+                "list auto-scrolled but anchored view still usable -> redirect");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_SNAPSHOT_VALUE,
+                CaptureTiming.decideAnchorMode(true, true, true, false, false, false, true),
+                "anchored view detached/covered unconditionally -> snapshot");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_SNAPSHOT_VALUE,
+                CaptureTiming.decideAnchorMode(true, false, false, false, true, true, true),
+                "in-place text mutation / WebView 400ms select -> snapshot");
+        assertEquals(
+                CaptureTiming.AnchorMode.USE_REDIRECTED_ANCHOR,
+                CaptureTiming.decideAnchorMode(true, false, false, false, true, true, false),
+                "mutated without usable snapshot -> redirect if view usable");
+    }
+
+    private static void testParseRuleRowForPackage() {
+        String prefix = "com.tencent.mm|";
+        assertNull(CaptureTiming.parseRuleRowForPackage("com.sina.weibo|a|text|b", prefix), "wrong package skipped");
+        assertNull(CaptureTiming.parseRuleRowForPackage("com.tencent.mm.plugin|a|text|b", prefix), "prefix boundary enforced");
+
+        String[] shortRow = CaptureTiming.parseRuleRowForPackage("com.tencent.mm|ChattingUI|text|MMNeat7extView", prefix);
+        assertTrue(shortRow != null && shortRow.length == 10, "exact 10 columns padded");
+        assertEquals("com.tencent.mm", shortRow[0], "col 0 pkg");
+        assertEquals("ChattingUI", shortRow[1], "col 1 activity");
+        assertEquals("text", shortRow[2], "col 2 type");
+        assertEquals("MMNeat7extView", shortRow[3], "col 3 name");
+        assertEquals("", shortRow[4], "col 4 padded");
+        assertEquals("", shortRow[9], "col 9 padded");
+
+        String[] fullRow = CaptureTiming.parseRuleRowForPackage(
+                "com.tencent.mm|ChattingUI|image|ImageView|FrameLayout|||EllipsizeLayout||t", prefix);
+        assertTrue(fullRow != null, "full row parsed");
+        assertEquals("", fullRow[5], "empty middle col 5");
+        assertEquals("EllipsizeLayout", fullRow[7], "col 7 uncle");
+        assertEquals("", fullRow[8], "empty col 8");
+        assertEquals("t", fullRow[9], "col 9 flags");
+    }
+
+    private static void testImmediateShadowAndDimPolicy() {
+        assertTrue(!CaptureTiming.shouldStartDragImmediately(false, false),
+                "default mode waits for drag circle exit");
+        assertTrue(CaptureTiming.shouldStartDragImmediately(false, true),
+                "default mode starts when moved outside circle");
+        assertTrue(CaptureTiming.shouldStartDragImmediately(true, false),
+                "immediate mode starts drag without movement");
+        assertTrue(CaptureTiming.shouldStartDragImmediately(true, true),
+                "immediate mode also starts when already moved");
+
+        assertTrue(CaptureTiming.shouldDimShadow(false, false, true),
+                "default mode dims whenever inside circle");
+        assertTrue(!CaptureTiming.shouldDimShadow(false, true, false),
+                "default mode vivid outside circle");
+        assertTrue(!CaptureTiming.shouldDimShadow(true, false, true),
+                "immediate mode starts vivid while still inside initial circle");
+        assertTrue(!CaptureTiming.shouldDimShadow(true, true, false),
+                "immediate mode vivid outside circle");
+        assertTrue(CaptureTiming.shouldDimShadow(true, true, true),
+                "immediate mode dims on re-entry after leaving circle");
+    }
+
+    private static void testImageMagicSniffing() {
+        byte[] weiboHeic = new byte[]{
+                0x00, 0x00, 0x00, 0x18,
+                'f', 't', 'y', 'p', 'h', 'e', 'i', 'c',
+                0x00, 0x00, 0x00, 0x00,
+                'm', 'i', 'f', '1', 'h', 'e', 'i', 'c'
+        };
+        assertEquals("image/heic", CaptureTiming.detectImageMimeFromMagic(weiboHeic, weiboHeic.length),
+                "Weibo HEIC header");
+
+        byte[] mifHeic = new byte[]{
+                0x00, 0x00, 0x00, 0x18,
+                'f', 't', 'y', 'p', 'm', 'i', 'f', '1',
+                0x00, 0x00, 0x00, 0x00,
+                'm', 'i', 'f', '1', 'h', 'e', 'i', 'c'
+        };
+        assertEquals("image/heic", CaptureTiming.detectImageMimeFromMagic(mifHeic, mifHeic.length),
+                "mif1 + compatible heic");
+
+        byte[] mifAvif = new byte[]{
+                0x00, 0x00, 0x00, 0x18,
+                'f', 't', 'y', 'p', 'm', 'i', 'f', '1',
+                0x00, 0x00, 0x00, 0x00,
+                'm', 'i', 'f', '1', 'a', 'v', 'i', 'f'
+        };
+        assertEquals("image/avif", CaptureTiming.detectImageMimeFromMagic(mifAvif, mifAvif.length),
+                "mif1 + compatible avif");
+
+        byte[] plainHeif = new byte[]{
+                0x00, 0x00, 0x00, 0x14,
+                'f', 't', 'y', 'p', 'm', 'i', 'f', '1',
+                0x00, 0x00, 0x00, 0x00,
+                'm', 'i', 'f', '1'
+        };
+        assertEquals("image/heif", CaptureTiming.detectImageMimeFromMagic(plainHeif, plainHeif.length),
+                "plain mif1 heif");
+
+        byte[] avif = new byte[]{
+                0x00, 0x00, 0x00, 0x10,
+                'f', 't', 'y', 'p', 'a', 'v', 'i', 'f',
+                0x00, 0x00, 0x00, 0x00
+        };
+        assertEquals("image/avif", CaptureTiming.detectImageMimeFromMagic(avif, avif.length),
+                "avif major brand");
+
+        byte[] mp4 = new byte[]{
+                0x00, 0x00, 0x00, 0x14,
+                'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+                0x00, 0x00, 0x02, 0x00,
+                'i', 's', 'o', 'm'
+        };
+        assertNull(CaptureTiming.detectImageMimeFromMagic(mp4, mp4.length),
+                "non-image mp4 ftyp must stay null");
+
+        byte[] jpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00};
+        assertEquals("image/jpeg", CaptureTiming.detectImageMimeFromMagic(jpeg, jpeg.length), "JPEG");
+
+        byte[] png = new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00};
+        assertEquals("image/png", CaptureTiming.detectImageMimeFromMagic(png, png.length), "PNG");
+
+        byte[] gif87a = new byte[]{'G', 'I', 'F', '8', '7', 'a', 0x01, 0x00};
+        byte[] gif89a = new byte[]{'G', 'I', 'F', '8', '9', 'a', 0x01, 0x00};
+        byte[] mangledGif = new byte[]{0x47, 0x48, 0x46, 0x39, 0x39, 0x60, 0x01, 0x00};
+        assertEquals("image/gif", CaptureTiming.detectImageMimeFromMagic(gif87a, gif87a.length), "GIF87a");
+        assertEquals("image/gif", CaptureTiming.detectImageMimeFromMagic(gif89a, gif89a.length), "GIF89a");
+        assertEquals("image/gif", CaptureTiming.detectImageMimeFromMagic(mangledGif, mangledGif.length), "QQ mangled GIF");
+
+        byte[] webp = new byte[]{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P'};
+        assertEquals("image/webp", CaptureTiming.detectImageMimeFromMagic(webp, webp.length), "WebP");
+
+        byte[] bmp = new byte[]{'B', 'M', 0x36, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0x36, 0, 0, 0};
+        byte[] bmText = new byte[]{'B', 'M', 'W', ' ', 'c', 'a', 'r', 's', ' ', 'l', 'o', 'g', '!', '\n'};
+        assertEquals("image/bmp", CaptureTiming.detectImageMimeFromMagic(bmp, bmp.length), "BMP");
+        assertNull(CaptureTiming.detectImageMimeFromMagic(bmText, bmText.length), "plain text BM... rejected");
+
+        assertNull(CaptureTiming.detectImageMimeFromMagic(null, 0), "null buffer");
+        assertNull(CaptureTiming.detectImageMimeFromMagic(new byte[]{0x01, 0x02}, 2), "short buffer");
+
+        assertTrue(CaptureTiming.shouldAppendSniffedSuffix("abc123", null, "image/heic"),
+                "extensionless name gets suffix");
+        assertTrue(CaptureTiming.shouldAppendSniffedSuffix("abc.0", null, "image/jpeg"),
+                "unknown-extension name gets image suffix");
+        assertTrue(CaptureTiming.shouldAppendSniffedSuffix("abc.tmp", "application/octet-stream", "image/png"),
+                "octet-stream extension gets image suffix");
+        assertTrue(!CaptureTiming.shouldAppendSniffedSuffix("abc.jpg", "image/jpeg", "image/jpeg"),
+                "real image extension kept");
+        assertTrue(!CaptureTiming.shouldAppendSniffedSuffix("doc.pdf", "application/pdf", "application/pdf"),
+                "non-image extension kept");
+    }
+
+    private static void assertTrue(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError(msg);
+        }
+    }
+
+    private static void assertNull(Object actual, String msg) {
+        if (actual != null) {
+            throw new AssertionError(msg + ": expected null but got " + actual);
+        }
+    }
+
+    private static void assertEquals(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void assertEquals(int expected, int actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+}

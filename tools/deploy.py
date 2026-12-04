@@ -86,6 +86,9 @@ def monitor_logs():
         "DragShareBridge:V",
         "DragBridge:V",
         "ContentCatcher:V",
+        "TopIslandAppBar:V",
+        "TransferDockIsland:V",
+        "TransferDockNativeIsland:V",
         "LSPosedFramework:I",
         "*:S"
     ]

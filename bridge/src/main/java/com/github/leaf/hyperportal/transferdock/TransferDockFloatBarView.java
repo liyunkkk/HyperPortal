@@ -40,6 +40,7 @@ public class TransferDockFloatBarView extends View {
     private float mTouchDownX;
     private float mTouchDownY;
     private boolean mMoved = false;
+    private boolean mTriggered = false;
     private boolean mNight;
     private boolean mRegionDark;
     private boolean mHasRegionSample;
@@ -165,6 +166,22 @@ public class TransferDockFloatBarView extends View {
         this.mClickListener = listener;
     }
 
+    public int getCurrentBarColor() {
+        return mPaint.getColor();
+    }
+
+    public float getVisualBarWidthPx() {
+        return dp(5);
+    }
+
+    public float getVisualBarHeightPx() {
+        return dp(52);
+    }
+
+    public float getVisualCornerRadiusPx() {
+        return dp(2.5f);
+    }
+
     @Override
     protected void onDraw(@NonNull Canvas canvas) {
         super.onDraw(canvas);
@@ -191,16 +208,21 @@ public class TransferDockFloatBarView extends View {
                 mTouchDownX = event.getRawX();
                 mTouchDownY = event.getRawY();
                 mMoved = false;
+                mTriggered = false;
                 setAlpha(0.6f);
                 return true;
 
             case MotionEvent.ACTION_MOVE:
+                if (mTriggered) {
+                    return true;
+                }
                 float dx = event.getRawX() - mTouchDownX;
                 float dy = event.getRawY() - mTouchDownY;
                 if (Math.abs(dx) > mTouchSlop || Math.abs(dy) > mTouchSlop) {
                     mMoved = true;
                     // Inward swipe (to the left from right edge)
                     if (dx < -dp(10)) {
+                        mTriggered = true;
                         setAlpha(1.0f);
                         triggerClick();
                         return true;
@@ -210,7 +232,8 @@ public class TransferDockFloatBarView extends View {
 
             case MotionEvent.ACTION_UP:
                 setAlpha(1.0f);
-                if (!mMoved) {
+                if (!mMoved && !mTriggered) {
+                    mTriggered = true;
                     triggerClick();
                 }
                 return true;
