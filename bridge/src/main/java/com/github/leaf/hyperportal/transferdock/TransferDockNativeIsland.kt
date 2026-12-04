@@ -163,6 +163,7 @@ internal class TransferDockNativeIsland(private val context: Context, private va
 
         @JvmStatic
         fun install(xposed: XposedInterface, loader: ClassLoader, dock: Supplier<TransferDockIslandController?>) {
+            retiring = false
             try {
                 // The window inherits this method. The stock result is preserved for all
                 // other windows and drags, including drops over a different native island.

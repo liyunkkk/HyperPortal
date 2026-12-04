@@ -1271,7 +1271,7 @@ public class TransferDockPanel extends FrameLayout {
         mPanelTintDrawable.setCornerRadius(mCurrentRadius);
         mDrawerLayout.invalidateOutline();
 
-        int targetBlurPx = Math.max(0, Math.round(dp(32) * clamp01(blurProgress)));
+        int targetBlurPx = Math.max(0, Math.round(dp(BLUR_RADIUS_DP) * clamp01(blurProgress)));
         if (mLocalBlurDrawable != null && mBlurSetCorner != null && mBlurSetRadius != null) {
             try {
                 mBlurSetCorner.invoke(mLocalBlurDrawable, mCurrentRadius);
@@ -1363,7 +1363,7 @@ public class TransferDockPanel extends FrameLayout {
         final float startBottom = start.bottom;
         final float startRadius = start.radius;
         final int startColor = start.useCustomColor ? start.fillColor : mTheme.panelFill;
-        final float endRadius = dp(PANEL_RADIUS_DP);
+        final float endRadius = mPanelRadiusPx;
         final int endColor = mTheme.panelFill;
         final boolean wideOrigin = (startRight - startLeft) >= getPanelWidthPx() * 0.5f;
         final float baseScale = interrupted ? startContentScale : (wideOrigin ? 0.94f : 0.86f);

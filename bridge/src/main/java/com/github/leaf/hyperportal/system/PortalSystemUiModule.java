@@ -2987,12 +2987,12 @@ public final class PortalSystemUiModule {
                 return;
             }
             if ("com.github.leaf.hyperportal.OPEN_TRANSFER_DOCK".equals(action)) {
-                if (mUseTransferDockIsland) {
-                    transferDockIsland().openPanel();
-                    return;
-                }
                 // HyperDock sends the live sidebar rect so the drawer can morph
-                // out of the dock tile instead of the edge handle.
+                // out of the dock tile in-place. Always honour an explicit
+                // HyperDock sidebar click with the in-place drawer even when
+                // island mode is active; without an anchor in island mode, try
+                // the native island first and fall back to the sidebar drawer
+                // if the island is empty or unavailable.
                 int dockW = intent.getIntExtra("dock_width", 0);
                 int dockH = intent.getIntExtra("dock_height", 0);
                 int dockCorner = intent.getIntExtra("dock_corner_radius", 0);
@@ -3003,6 +3003,11 @@ public final class PortalSystemUiModule {
                     if (dockLeft >= 0 && dockTop >= 0) {
                         anchorBounds = new android.graphics.Rect(
                                 dockLeft, dockTop, dockLeft + dockW, dockTop + dockH);
+                    }
+                }
+                if (anchorBounds == null && mUseTransferDockIsland) {
+                    if (transferDockIsland().openPanel()) {
+                        return;
                     }
                 }
                 transferDockSidebar().openDrawer(anchorBounds, dockCorner);

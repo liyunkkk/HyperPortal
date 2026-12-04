@@ -472,9 +472,10 @@ public class TransferDockController {
             hideFloatBar();
         }
         mMainHandler.post(() -> {
-            // mSidebarEnabled only gates the edge handle. An explicit HyperDock
-            // anchor must still open the drawer while the handle stays hidden.
-            if (!mSidebarEnabled && boundsCopy == null) return;
+            // mSidebarEnabled only gates the automatic edge handle; an explicit
+            // openDrawer call (from HyperDock or a direct broadcast) must always
+            // open the drawer as long as the controller has not been disposed.
+            if (mDisposed) return;
             try {
                 boolean fromCapsule = mCapsuleAttached && mCapsuleView != null;
                 boolean fromFloatBar = !fromCapsule && mFloatBarAttached && mFloatBarView != null;
@@ -489,7 +490,7 @@ public class TransferDockController {
                 }
                 mPanelView.setController(this);
                 mPanelView.setCollapseTargetProvider(() -> {
-                    if (!mPanelAttached || mPanelParams == null || mPanelParams.x != mPanelRestX) {
+                    if (!mSidebarEnabled || !mPanelAttached || mPanelParams == null || mPanelParams.x != mPanelRestX) {
                         return null;
                     }
                     if (TransferDockManager.getInstance(mContext).getItemCount() <= 0) {
@@ -574,8 +575,8 @@ public class TransferDockController {
                 int capScreenTop = mCapsuleParams != null ? mCapsuleParams.y : barAnchorTop + (dp(68) - dp(112)) / 2;
                 int capScreenBottom = capScreenTop + dp(112);
 
-                int slackLeft = dp(12);
-                int slackRight = dp(8);
+                int slackLeft = alignRight ? dp(12) : panelRestX;
+                int slackRight = alignRight ? panelRestX : dp(12);
                 int slackV = dp(16);
                 mPanelEnvWidth = slackLeft + panelWidth + slackRight;
                 mPanelEnvTop = Math.max(0, Math.min(panelTop, Math.min(barScreenTop, capScreenTop)) - slackV);

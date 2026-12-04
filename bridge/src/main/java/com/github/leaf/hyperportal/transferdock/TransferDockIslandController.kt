@@ -339,8 +339,9 @@ internal class TransferDockIslandController(
         render()
     }
 
-    fun openPanel() {
-        if (enabled && canShow() && items.isNotEmpty()) TransferDockNativeIsland.requestOpen()
+    fun openPanel(): Boolean {
+        if (!enabled || !canShow() || items.isEmpty()) return false
+        return TransferDockNativeIsland.requestOpen()
     }
 
     fun dispatchPanelTouch(window: View, event: MotionEvent, mayStart: Boolean): Boolean {
