@@ -276,15 +276,17 @@ private fun BigBangOverlayContent(
 ) {
     // The segmentation sheet intentionally stays light to match the approved Liquid Glass preview.
     val panelMetrics = rememberOverlayPanelMetrics()
-    val panelBackground = Color(0xD9FFFFFF)
+    // 柔光玻璃：染色刻意做得比旧版透（alpha 132/108/118/138），
+    // 让底层内容透上来；真正的"玻璃感"来自下面的高光/反光/描边多层叠加。
+    val panelBackground = Color(0x84FFFFFF)
     val panelFallbackBackground = Color(0xF5F8FCFF)
     val panelBrush = remember {
         Brush.verticalGradient(
             listOf(
-                Color(0xE0FFFFFF),
-                Color(0xD8F1F7FF),
-                Color(0xD2E6F0FC),
-                Color(0xDCEFF6FF),
+                Color(0x84FFFFFF),
+                Color(0x6CF6FAFF),
+                Color(0x76EEF5FF),
+                Color(0x8AF7FBFF),
             ),
         )
     }
@@ -292,9 +294,13 @@ private fun BigBangOverlayContent(
     val panelFallbackBrush = remember {
         Brush.verticalGradient(listOf(Color(0xF5F8FBFF), Color(0xF0EDF3F9)))
     }
-    val panelBorder = Color.White.copy(alpha = 0.98f)
-    val innerTopHighlight = Color.White.copy(alpha = 0.90f)
-    val innerBottomHighlight = Color(0xFFB9D3F1).copy(alpha = 0.46f)
+    val panelBorder = Color.White
+    val innerTopHighlight = Color.White.copy(alpha = 0.96f)
+    val innerBottomHighlight = Color(0xFF7896BE).copy(alpha = 0.18f)
+    // 玻璃层：暖色渗光 + 冷色反光 + 斜向高光 + 磨砂颗粒
+    val glassWarmGlow = Color(0x38FFE2C4)
+    val glassCoolGlow = Color(0x4DBCD6FF)
+    val glassSheen = Color(0x96FFFFFF)
     val topBarColor = Color.White.copy(alpha = 0.32f)
     val bottomBarColor = Color.White.copy(alpha = 0.30f)
     val dividerColor = Color(0xFF829BB8).copy(alpha = 0.16f)
@@ -378,8 +384,15 @@ private fun BigBangOverlayContent(
             backgroundBrush = panelBrush,
             fallbackBackgroundBrush = panelFallbackBrush,
             borderColor = panelBorder,
+            borderWidth = 1.5.dp,
             innerTopHighlightColor = innerTopHighlight,
+            innerTopHighlightWidth = 1.2.dp,
             innerBottomHighlightColor = innerBottomHighlight,
+            innerBottomHighlightWidth = 1.2.dp,
+            warmGlowColor = glassWarmGlow,
+            coolGlowColor = glassCoolGlow,
+            sheenColor = glassSheen,
+            grainAlpha = 0.10f,
             shadowColor = if (panelMetrics.multiWindow) null else shadowColor,
         ) {
             OverlayPanelScaffold(

@@ -69,6 +69,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.ceil
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private val OverlayBottomBarContentOffset = (-2).dp
@@ -113,9 +114,21 @@ internal fun FloatingPanel(
     backgroundBrush: Brush? = null,
     fallbackBackgroundBrush: Brush? = null,
     borderColor: Color = Color.Transparent,
+    borderWidth: Dp = 1.dp,
     innerTopHighlightColor: Color = Color.Transparent,
+    innerTopHighlightWidth: Dp = 1.5.dp,
     innerBottomHighlightColor: Color = Color.Transparent,
+    innerBottomHighlightWidth: Dp = 1.dp,
     shadowColor: Color? = null,
+    // ── 柔光玻璃层 ──────────────────────────────────────────────
+    /** 左上暖色渗光，颜色来自底图的暖调，给玻璃"吸色"的观感。 */
+    warmGlowColor: Color = Color.Transparent,
+    /** 右下冷色反光，制造玻璃厚度。 */
+    coolGlowColor: Color = Color.Transparent,
+    /** 左上→右下斜向高光，是"玻璃"最核心的一笔。 */
+    sheenColor: Color = Color.Transparent,
+    /** 磨砂颗粒强度 0..1，消除塑料感。 */
+    grainAlpha: Float = 0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     var blurActive by remember { mutableStateOf(false) }
@@ -146,7 +159,7 @@ internal fun FloatingPanel(
                 ),
             shape = shape,
             color = Color.Transparent,
-            border = androidx.compose.foundation.BorderStroke(1.dp, borderColor),
+            border = androidx.compose.foundation.BorderStroke(borderWidth, borderColor),
             tonalElevation = 0.dp,
             shadowElevation = 0.dp,
         ) {
@@ -165,13 +178,75 @@ internal fun FloatingPanel(
                 } else {
                     Modifier.background(activeColor)
                 }
+                // 磨砂颗粒：64×64 噪声位图平铺，只叠在玻璃内部
+                val grainPaint = remember(grainAlpha) {
+                    if (grainAlpha <= 0f) {
+                        null
+                    } else {
+                        val edge = 64
+                        val pixels = IntArray(edge * edge)
+                        val random = java.util.Random(7L)
+                        for (i in pixels.indices) {
+                            val v = 118 + random.nextInt(20)
+                            pixels[i] = android.graphics.Color.argb(255, v, v, v)
+                        }
+                        val bitmap = Bitmap.createBitmap(edge, edge, Bitmap.Config.ARGB_8888)
+                        bitmap.setPixels(pixels, 0, edge, 0, 0, edge, edge)
+                        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            shader = android.graphics.BitmapShader(
+                                bitmap,
+                                android.graphics.Shader.TileMode.REPEAT,
+                                android.graphics.Shader.TileMode.REPEAT,
+                            )
+                            alpha = (grainAlpha.coerceIn(0f, 1f) * 255).toInt()
+                        }
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .then(fillModifier)
                         .drawBehind {
+                            // 暖色渗光（左上）
+                            if (warmGlowColor != Color.Transparent) {
+                                drawRect(
+                                    Brush.radialGradient(
+                                        colors = listOf(warmGlowColor, Color.Transparent),
+                                        center = Offset(size.width * 0.16f, size.height * 0.05f),
+                                        radius = min(size.width, size.height) * 0.66f,
+                                    ),
+                                )
+                            }
+                            // 冷色反光（右下）
+                            if (coolGlowColor != Color.Transparent) {
+                                drawRect(
+                                    Brush.radialGradient(
+                                        colors = listOf(Color.Transparent, coolGlowColor),
+                                        center = Offset(size.width * 0.86f, size.height * 0.84f),
+                                        radius = min(size.width, size.height) * 0.80f,
+                                    ),
+                                )
+                            }
+                            // 斜向高光
+                            if (sheenColor != Color.Transparent) {
+                                drawRect(
+                                    Brush.linearGradient(
+                                        colors = listOf(sheenColor, Color.Transparent),
+                                        start = Offset.Zero,
+                                        end = Offset(size.width * 0.66f, size.height * 0.58f),
+                                    ),
+                                )
+                            }
+                            // 磨砂颗粒（画在内容之下）
+                            grainPaint?.let { paint ->
+                                drawIntoCanvas { canvas ->
+                                    canvas.nativeCanvas.drawRect(
+                                        0f, 0f, size.width, size.height, paint,
+                                    )
+                                }
+                            }
                             if (innerTopHighlightColor != Color.Transparent) {
-                                val stroke = 1.5.dp.toPx()
+                                val stroke = innerTopHighlightWidth.toPx()
                                 drawLine(
                                     color = innerTopHighlightColor,
                                     start = Offset(0f, stroke * 0.5f),
@@ -180,7 +255,7 @@ internal fun FloatingPanel(
                                 )
                             }
                             if (innerBottomHighlightColor != Color.Transparent) {
-                                val stroke = 1.dp.toPx()
+                                val stroke = innerBottomHighlightWidth.toPx()
                                 drawLine(
                                     color = innerBottomHighlightColor,
                                     start = Offset(0f, size.height - stroke * 0.5f),

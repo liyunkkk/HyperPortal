@@ -19,6 +19,8 @@ internal class BoomWordsLayout(context: Context) {
     private val mWordBaseWidth: Int
     private val mPuncMinWidth: Int
     private val mPuncBaseWidth: Int
+    /** 词格水平间距；排版累计宽度时必须算进去，否则每行会溢出后一个词格。 */
+    private val mChipGap: Int
     private val mWordPaint: TextPaint
     private val mPuncPaint: TextPaint
 
@@ -52,6 +54,7 @@ internal class BoomWordsLayout(context: Context) {
         mWordBaseWidth = res.getDimensionPixelSize(R.dimen.word_base_width)
         mPuncMinWidth = res.getDimensionPixelSize(R.dimen.punc_min_width)
         mPuncBaseWidth = res.getDimensionPixelSize(R.dimen.punc_base_width)
+        mChipGap = res.getDimensionPixelSize(R.dimen.chip_column_gap)
         mWordPaint = View.inflate(context, R.layout.boom_chip_layout, null)
             .findViewById<TextView>(R.id.word).paint
         mPuncPaint = View.inflate(context, R.layout.boom_punc_layout, null)
@@ -272,7 +275,9 @@ internal class BoomWordsLayout(context: Context) {
                 remain = mBoomPageWidth
             }
             val chipWidth = measureChip(i)
-            if (chipWidth > remain) {
+            // 行内第一个词格不需要前置间距
+            val needed = chipWidth + if (count > 0) mChipGap else 0
+            if (needed > remain) {
                 if (count == 0) {
                     mIdToRow[i] = mRowCount.size
                     addRow(i, 1, false)
@@ -286,7 +291,7 @@ internal class BoomWordsLayout(context: Context) {
                 }
             } else {
                 ++count
-                remain -= chipWidth
+                remain -= needed
                 mIdToRow[i] = mRowCount.size
             }
             ++i

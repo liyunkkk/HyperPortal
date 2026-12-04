@@ -1,17 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 柔光玻璃词格：圆角矩形（9dp），宽度基准 = 左右 padding（12+12=24dp） -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <corners android:radius="18dp" />
+    <corners android:radius="9dp" />
     <gradient
         android:angle="270"
-        android:startColor="#DCFFFFFF"
-        android:endColor="#91F4F9FF" />
+        android:startColor="#F0FFFFFF"
+        android:centerColor="#DCFCFDFF"
+        android:endColor="#CDEDF5FF" />
     <stroke
-        android:width="1dp"
-        android:color="#BFFFFFFF" />
+        android:width="0.8dp"
+        android:color="#EEFFFFFF" />
     <padding
-        android:bottom="6dp"
-        android:left="11dp"
-        android:right="11dp"
-        android:top="6dp" />
+        android:bottom="7dp"
+        android:left="12dp"
+        android:right="12dp"
+        android:top="7dp" />
 </shape>

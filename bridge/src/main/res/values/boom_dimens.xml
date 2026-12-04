@@ -8,14 +8,18 @@
     <dimen name="select_rect_margin_top">16dp</dimen>
     <dimen name="select_rect_top_offset">28dp</dimen>
     <dimen name="chip_text_size">15dp</dimen>
-    <dimen name="chip_row_padding_top">5dp</dimen>
+    <!-- 行间距：每行上下各 4dp，相邻两行合计 8dp -->
+    <dimen name="chip_row_padding_top">4dp</dimen>
     <dimen name="chip_row_height">54dp</dimen>
     <dimen name="chip_row_move_up_offset">-30dp</dimen>
     <dimen name="chip_row_move_down_offset">18dp</dimen>
-    <dimen name="word_min_width">33dp</dimen>
-    <dimen name="word_base_width">18dp</dimen>
-    <dimen name="punc_min_width">21dp</dimen>
-    <dimen name="punc_base_width">8dp</dimen>
+    <!-- 词格宽度基准必须等于 chip 左右 padding 之和（12 + 12），否则测量比渲染窄，词格会挤在一起 -->
+    <dimen name="word_min_width">40dp</dimen>
+    <dimen name="word_base_width">24dp</dimen>
+    <dimen name="punc_min_width">30dp</dimen>
+    <dimen name="punc_base_width">24dp</dimen>
+    <!-- 词格水平间距 -->
+    <dimen name="chip_column_gap">7dp</dimen>
     <dimen name="auto_scroll_top">100dp</dimen>
     <dimen name="auto_scroll_bottom">165dp</dimen>
     <dimen name="fake_select_bar_margin_top">33dp</dimen>

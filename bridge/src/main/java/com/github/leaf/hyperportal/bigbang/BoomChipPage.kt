@@ -43,6 +43,8 @@ internal class BoomChipPage(activity: Activity, contentView: View, enableLegacyM
     private val mScrollerBaseInset: Int
     private val mTableBasePaddingTop: Int
     private val mTableBasePaddingBottom: Int
+    /** 词格水平间距，与 BoomWordsLayout 的排版计算共用同一份 dimen。 */
+    private val mChipColumnGap: Int
 
     var mSavedData: Serializable? = null
     private var mOnAdjacentRequestListener: OnAdjacentRequestListener? = null
@@ -151,6 +153,7 @@ internal class BoomChipPage(activity: Activity, contentView: View, enableLegacyM
             }
         })
         mTableBasePaddingTop = mBoomTable.paddingTop
+        mChipColumnGap = mUiContext.resources.getDimensionPixelOffset(R.dimen.chip_column_gap)
         mTableBasePaddingBottom = mBoomTable.paddingBottom
     }
 
@@ -457,7 +460,12 @@ internal class BoomChipPage(activity: Activity, contentView: View, enableLegacyM
                 )
                 val chip = BoomChip(start + j, chipView)
                 chipView.tag = chip
-                row.addView(chipView)
+                val chipLp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                chipLp.marginEnd = mChipColumnGap
+                row.addView(chipView, chipLp)
             }
             mBoomConent.addView(row)
         }
