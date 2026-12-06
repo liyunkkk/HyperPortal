@@ -5,6 +5,8 @@ import com.github.leaf.hyperportal.R
 import android.util.Log
 
 import android.app.SearchManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -16,16 +18,34 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -34,15 +54,19 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -59,6 +83,9 @@ class TextSegmentationActivity : ComponentActivity() {
     private var launchTouchY by mutableIntStateOf(-1)
     private var currentText = ""
     private var currentSegment: IntArray? = null
+    private var cleanedLinkResult by mutableStateOf<CleanLinkResult?>(null)
+    private var backupOriginalText: String? = null
+    private var backupOriginalSegment: IntArray? = null
     private var animatedDismissRequester: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,6 +115,7 @@ class TextSegmentationActivity : ComponentActivity() {
                 contentView = legacyContentView,
                 touchX = launchTouchX,
                 touchY = launchTouchY,
+                cleanLinkResult = cleanedLinkResult,
                 onDismissRequesterChanged = { animatedDismissRequester = it },
                 onDismissRequest = { shouldDismissPage() },
                 onDismissFinished = { finish() },
@@ -95,6 +123,10 @@ class TextSegmentationActivity : ComponentActivity() {
                 onSelectAll = { selectAll() },
                 onShareAll = { shareAll() },
                 onMore = { showUnsupportedAction() },
+                onToggleCleanLink = { toggleCleanLinks() },
+                onOpenCleanLink = { url -> openCleanedLink(url) },
+                onCopyCleanLinks = { copyCleanedLinks() },
+                onCopyExtractCode = { code -> copyExtractCode(code) },
             )
         }
 
@@ -125,6 +157,10 @@ class TextSegmentationActivity : ComponentActivity() {
     /** Called by the imported selection toolbar. */
     fun openSearch(text: String, type: Int) {
         if (text.isBlank()) {
+            return
+        }
+        if (type == BoomActionHandler.SEARCH_WEB && LinkCleaner.isDirectlyOpenableUrl(text)) {
+            openUrlDirectly(text.trim())
             return
         }
         if (type == BoomActionHandler.SEARCH_DICTIONARY &&
@@ -169,6 +205,9 @@ class TextSegmentationActivity : ComponentActivity() {
         updateLaunchPosition()
         currentText = ""
         currentSegment = null
+        cleanedLinkResult = null
+        backupOriginalText = null
+        backupOriginalSegment = null
         boomChipPage?.prepareForReinit()
         segmentLocally(inputText)
     }
@@ -237,6 +276,113 @@ class TextSegmentationActivity : ComponentActivity() {
         Toast.makeText(this, R.string.bigbang_action_placeholder, Toast.LENGTH_SHORT).show()
     }
 
+    private fun toggleCleanLinks() {
+        val page = boomChipPage ?: return
+        // 再次点击：无损还原回原始分词词格
+        if (cleanedLinkResult != null) {
+            val origText = backupOriginalText
+            val origSeg = backupOriginalSegment
+            if (!origText.isNullOrEmpty() && origSeg != null && origSeg.isNotEmpty()) {
+                if (page.replaceAllWords(origSeg, origText, selectAllAfterLayout = false)) {
+                    currentText = origText
+                    currentSegment = origSeg
+                }
+            }
+            cleanedLinkResult = null
+            backupOriginalText = null
+            backupOriginalSegment = null
+            Toast.makeText(this, R.string.bigbang_clean_link_restored, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val sourceText = page.getSelectedTextOrNull()?.takeIf { it.isNotBlank() } ?: currentText
+        val result = LinkCleaner.extract(sourceText)
+        if (result.isEmpty) {
+            Toast.makeText(this, R.string.bigbang_clean_link_none, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val (displayText, cleanSegment) = LinkCleaner.buildWordSegments(result.links)
+        if (displayText.isEmpty() || cleanSegment.isEmpty()) {
+            Toast.makeText(this, R.string.bigbang_clean_link_none, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        backupOriginalText = currentText
+        backupOriginalSegment = currentSegment?.copyOf()
+        if (!page.replaceAllWords(cleanSegment, displayText, selectAllAfterLayout = true)) {
+            backupOriginalText = null
+            backupOriginalSegment = null
+            Toast.makeText(this, R.string.bigbang_clean_link_none, Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentText = displayText
+        currentSegment = cleanSegment
+        cleanedLinkResult = result
+
+        // 提取成功后自动复制到剪贴板，一步到位
+        val copyTip = when {
+            result.links.size > 1 -> getString(R.string.bigbang_clean_link_copied_multi, result.links.size)
+            !result.primaryExtractCode.isNullOrBlank() -> getString(R.string.bigbang_clean_link_copied_pwd)
+            else -> getString(R.string.bigbang_clean_link_copied)
+        }
+        copyTextToClipboard(result.copyPayload, copyTip)
+    }
+
+    private fun openCleanedLink(fallbackUrl: String) {
+        val result = cleanedLinkResult
+        // 单条链接场景下，若用户通过词格拆字微调了选区且结果仍是合法链接，优先打开微调后的内容
+        val selected = if (result != null && result.links.size == 1) {
+            boomChipPage?.getSelectedTextOrNull()?.trim()
+        } else {
+            null
+        }
+        val target = if (!selected.isNullOrEmpty() && LinkCleaner.isDirectlyOpenableUrl(selected)) {
+            selected
+        } else {
+            fallbackUrl
+        }
+        openUrlDirectly(target)
+    }
+
+    private fun openUrlDirectly(url: String) {
+        try {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(viewIntent)
+        } catch (error: Throwable) {
+            Log.w(TAG, "failed to open cleaned url: $url", error)
+            Toast.makeText(this, R.string.bigbang_clean_link_open_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun copyCleanedLinks() {
+        val result = cleanedLinkResult ?: return
+        val selected = boomChipPage?.getSelectedTextOrNull()?.trim()
+        val payload = if (!selected.isNullOrEmpty()) selected else result.copyPayload
+        val tip = if (result.links.size > 1 && selected.isNullOrEmpty()) {
+            getString(R.string.bigbang_clean_link_copied_multi, result.links.size)
+        } else {
+            getString(R.string.bigbang_clean_link_copied)
+        }
+        copyTextToClipboard(payload, tip)
+    }
+
+    private fun copyExtractCode(code: String) {
+        copyTextToClipboard(code, getString(R.string.bigbang_clean_link_code_copied, code))
+    }
+
+    private fun copyTextToClipboard(text: String, tip: String) {
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("HyperPortalLink", text))
+            Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
+        } catch (error: Throwable) {
+            Log.w(TAG, "copyTextToClipboard failed", error)
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         boomChipPage?.captureSelectedState()?.let { outState.putSerializable(SELECTED_STATE, it) }
         currentSegment?.let {
@@ -266,6 +412,7 @@ private fun BigBangOverlayContent(
     contentView: View,
     touchX: Int,
     touchY: Int,
+    cleanLinkResult: CleanLinkResult?,
     onDismissRequesterChanged: ((() -> Unit)?) -> Unit,
     onDismissRequest: () -> Boolean,
     onDismissFinished: () -> Unit,
@@ -273,6 +420,10 @@ private fun BigBangOverlayContent(
     onSelectAll: () -> Unit,
     onShareAll: () -> Unit,
     onMore: () -> Unit,
+    onToggleCleanLink: () -> Unit,
+    onOpenCleanLink: (String) -> Unit,
+    onCopyCleanLinks: () -> Unit,
+    onCopyExtractCode: (String) -> Unit,
 ) {
     // The segmentation sheet intentionally stays light to match the approved Liquid Glass preview.
     val panelMetrics = rememberOverlayPanelMetrics()
@@ -450,11 +601,18 @@ private fun BigBangOverlayContent(
                         dividerColor = dividerColor,
                         leading = {
                             OverlayIconAction(
-                                imageVector = LiquidGlassIcons.Ocr,
-                                tint = mutedIconTint,
-                                enabled = false,
-                                onClick = {},
-                                contentDescription = stringResource(R.string.bigbang_action_ocr),
+                                imageVector = LiquidGlassIcons.LinkClean,
+                                tint = iconTint,
+                                enabled = true,
+                                active = cleanLinkResult != null,
+                                onClick = onToggleCleanLink,
+                                contentDescription = stringResource(
+                                    if (cleanLinkResult != null) {
+                                        R.string.bigbang_action_restore_original
+                                    } else {
+                                        R.string.bigbang_action_clean_link
+                                    },
+                                ),
                             )
                         },
                         center = {
@@ -486,8 +644,138 @@ private fun BigBangOverlayContent(
                             .padding(bottom = 4.dp),
                         factory = { contentView },
                     )
+                    var lastCleanResult by remember { mutableStateOf<CleanLinkResult?>(null) }
+                    if (cleanLinkResult != null && !cleanLinkResult.isEmpty) {
+                        lastCleanResult = cleanLinkResult
+                    }
+                    AnimatedVisibility(
+                        visible = cleanLinkResult != null && !cleanLinkResult.isEmpty,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(160)) { it / 2 },
+                    ) {
+                        val activeResult = lastCleanResult ?: return@AnimatedVisibility
+                        CleanedLinkQuickBar(
+                            result = activeResult,
+                            onOpenLink = onOpenCleanLink,
+                            onCopyLinks = onCopyCleanLinks,
+                            onCopyCode = onCopyExtractCode,
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CleanedLinkQuickBar(
+    result: CleanLinkResult,
+    onOpenLink: (String) -> Unit,
+    onCopyLinks: () -> Unit,
+    onCopyCode: (String) -> Unit,
+) {
+    val links = result.links
+    val extractCode = result.primaryExtractCode
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (links.size == 1) {
+                CleanedLinkCapsule(
+                    label = stringResource(R.string.bigbang_clean_link_open),
+                    icon = LiquidGlassIcons.OpenExternal,
+                    primary = true,
+                    onClick = { onOpenLink(links[0].url) },
+                )
+                CleanedLinkCapsule(
+                    label = stringResource(R.string.bigbang_clean_link_copy),
+                    icon = LiquidGlassIcons.Copy,
+                    primary = false,
+                    onClick = onCopyLinks,
+                )
+            } else {
+                links.forEachIndexed { index, item ->
+                    CleanedLinkCapsule(
+                        label = stringResource(R.string.bigbang_clean_link_open_index, index + 1),
+                        icon = LiquidGlassIcons.OpenExternal,
+                        primary = index == 0,
+                        onClick = { onOpenLink(item.url) },
+                    )
+                }
+                CleanedLinkCapsule(
+                    label = stringResource(R.string.bigbang_clean_link_copy_all),
+                    icon = LiquidGlassIcons.Copy,
+                    primary = false,
+                    onClick = onCopyLinks,
+                )
+            }
+            if (!extractCode.isNullOrBlank()) {
+                CleanedLinkCapsule(
+                    label = stringResource(R.string.bigbang_clean_link_code_label, extractCode),
+                    icon = LiquidGlassIcons.Copy,
+                    primary = false,
+                    onClick = { onCopyCode(extractCode) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanedLinkCapsule(
+    label: String,
+    icon: ImageVector,
+    primary: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(17.dp)
+    val bgBrush = if (primary) {
+        Brush.verticalGradient(listOf(Color(0xFF6AAEFF), Color(0xFF3E84EE)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xE8FFFFFF), Color(0xD2EDF5FF)))
+    }
+    val borderColor = if (primary) {
+        Color.White.copy(alpha = 0.55f)
+    } else {
+        Color.White.copy(alpha = 0.95f)
+    }
+    val contentColor = if (primary) Color.White else Color(0xFF2D4360)
+
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(bgBrush)
+            .border(1.dp, borderColor, shape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

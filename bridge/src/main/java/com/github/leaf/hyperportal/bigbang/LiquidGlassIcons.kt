@@ -310,4 +310,157 @@ internal object LiquidGlassIcons {
             }
         }.build()
     }
+
+    /**
+     * 斜向双链环 + 左上极简星芒（一键提取/净化链接）。
+     */
+    val LinkClean: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "LiquidLinkClean",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            // 右上链环
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(10.5f, 13.5f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = false, 17f, 13.5f)
+                lineTo(19.6f, 10.9f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = false, 13.1f, 4.4f)
+                lineTo(11.6f, 5.9f)
+            }
+            // 左下链环
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(13.5f, 10.5f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = false, 7f, 10.5f)
+                lineTo(4.4f, 13.1f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = false, 10.9f, 19.6f)
+                lineTo(12.4f, 18.1f)
+            }
+            // 左上净化星芒（利用 45° 双链环的左上空白角，18dp 下清晰不粘连）
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = 1.65f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5.2f, 2.8f)
+                verticalLineTo(7.6f)
+            }
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = 1.65f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(2.8f, 5.2f)
+                horizontalLineTo(7.6f)
+            }
+        }.build()
+    }
+
+    /**
+     * 外链直达图标（方框 + 右上箭头）。
+     */
+    val OpenExternal: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "LiquidOpenExternal",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(18f, 13f)
+                verticalLineTo(19f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 16f, 21f)
+                horizontalLineTo(5f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 3f, 19f)
+                verticalLineTo(8f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 5f, 6f)
+                horizontalLineTo(11f)
+            }
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(15f, 3f)
+                horizontalLineTo(21f)
+                verticalLineTo(9f)
+            }
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(10f, 14f)
+                lineTo(21f, 3f)
+            }
+        }.build()
+    }
+
+    /**
+     * 极简双页复制图标。
+     */
+    val Copy: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "LiquidCopy",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(11f, 9f)
+                horizontalLineTo(18f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 20f, 11f)
+                verticalLineTo(18f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 18f, 20f)
+                horizontalLineTo(11f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 9f, 18f)
+                verticalLineTo(11f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 11f, 9f)
+                close()
+            }
+            path(
+                stroke = StrokeBrush,
+                strokeLineWidth = STROKE_WIDTH,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5f, 15f)
+                horizontalLineTo(4f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2f, 13f)
+                verticalLineTo(4f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 4f, 2f)
+                horizontalLineTo(13f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 15f, 4f)
+                verticalLineTo(5f)
+            }
+        }.build()
+    }
 }

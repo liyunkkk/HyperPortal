@@ -279,6 +279,44 @@ internal class BoomChipPage(activity: Activity, contentView: View, enableLegacyM
     val originalText: String
         get() = mLayout.getOriText()
 
+    fun getSelectedTextOrNull(): String? {
+        if (!mBoomActionHandler.hasSelection()) {
+            return null
+        }
+        return mBoomActionHandler.getSelectedText()
+    }
+
+    /**
+     * 无损替换全部词格（用于「净化链接」切换与「还原原文」），
+     * 不沿用旧选区偏移，按需在首帧布局完成后自动全选。
+     */
+    fun replaceAllWords(
+        segment: IntArray,
+        text: String,
+        selectAllAfterLayout: Boolean,
+    ): Boolean {
+        mBoomActionHandler.clearSelectionStateForRelayout()
+        mSavedData = null
+        mBoomConent.removeAllViews()
+        if (!mLayout.layoutWords(segment, text, -1)) {
+            return false
+        }
+        initChips(false)
+        mBoomConent.viewTreeObserver.addOnGlobalLayoutListener(
+            object : OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    mBoomConent.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                    updateScrollerInsetsForContent()
+                    if (selectAllAfterLayout) {
+                        selectAll()
+                    }
+                }
+            },
+        )
+        mScroller.scrollTo(0, 0)
+        return true
+    }
+
     fun selectAll() {
         val wordCount = mLayout.getWordCount()
         if (wordCount <= 0) {

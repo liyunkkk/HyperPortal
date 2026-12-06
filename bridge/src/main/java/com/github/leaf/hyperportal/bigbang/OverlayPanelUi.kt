@@ -574,11 +574,13 @@ internal fun OverlayIconAction(
     imageVector: ImageVector,
     tint: Color,
     enabled: Boolean = true,
+    active: Boolean = false,
     onClick: () -> Unit,
     contentDescription: String,
 ) {
-    val pillBg = Color.White.copy(alpha = 0.68f)
-    val pillBorder = Color.White.copy(alpha = 0.95f)
+    val pillBg = if (active) Color(0x2E4A92F4) else Color.White.copy(alpha = 0.68f)
+    val pillBorder = if (active) Color(0x994A92F4) else Color.White.copy(alpha = 0.95f)
+    val effectiveTint = if (active) Color(0xFF2B6DE0) else tint
     Box(
         modifier = Modifier
             .requiredWidth(36.dp)
@@ -598,7 +600,7 @@ internal fun OverlayIconAction(
         Icon(
             imageVector = imageVector,
             contentDescription = contentDescription,
-            tint = tint,
+            tint = effectiveTint,
             modifier = Modifier.size(18.dp),
         )
     }
