@@ -956,7 +956,7 @@ public final class PortalSystemUiModule {
         try {
             TransferDockNativeIsland.dispose();
         } catch (Throwable t) {
-            Log.w(TAG, "island dispose during hot reload failed", t);
+            PortalLog.w(TAG, "island dispose during hot reload failed", t);
         }
         SystemUiOverlay overlay = sOverlay;
         sOverlay = null;
@@ -3167,12 +3167,12 @@ public final class PortalSystemUiModule {
                 }
                 String activeId = intent.getStringExtra(EXTRA_INSTANCE_ID);
                 if (!INSTANCE_ID.equals(activeId)) {
-                    Log.i(TAG, "tearing down superseded SystemUiOverlay instance ("
+                    PortalLog.i(TAG, "tearing down superseded SystemUiOverlay instance ("
                             + INSTANCE_ID + " -> " + activeId + ")");
                     if (sOverlay == this) {
                         sOverlay = null;
                     }
-                    teardown();
+                    dispose();
                 }
                 return;
             }
