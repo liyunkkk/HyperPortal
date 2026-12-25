@@ -9,6 +9,11 @@ public final class CaptureTimingTest {
         testParseRuleRowForPackage();
         testImmediateShadowAndDimPolicy();
         testImageMagicSniffing();
+        testAnimatedSourceLookup();
+        testAnimationUrlScoring();
+        testAnimatedHeifSequenceHead();
+        testStickerMetadata();
+        testEncodedImageSelection();
         System.out.println("CaptureTimingTest PASSED");
     }
 
@@ -197,6 +202,122 @@ public final class CaptureTimingTest {
                 "real image extension kept");
         assertTrue(!CaptureTiming.shouldAppendSniffedSuffix("doc.pdf", "application/pdf", "application/pdf"),
                 "non-image extension kept");
+    }
+
+    private static void testAnimatedSourceLookup() {
+        assertTrue(CaptureTiming.shouldProbeEncodedSource(true, false, false, false),
+                "static thumbnail descriptor still needs an animated original lookup");
+        assertTrue(!CaptureTiming.shouldProbeEncodedSource(true, false, false, true),
+                "verified animated descriptor is already the original");
+        assertTrue(!CaptureTiming.shouldProbeEncodedSource(true, true, false, false),
+                "do not collect a second hint for the same extraction");
+        assertTrue(!CaptureTiming.shouldProbeEncodedSource(true, false, true, false),
+                "explicit animated source path needs no second lookup");
+        assertTrue(!CaptureTiming.shouldProbeEncodedSource(false, false, false, false),
+                "text and unrelated views must not trigger source probing");
+        String md5 = "0123456789abcdef0123456789abcdef";
+        assertEquals(md5, CaptureTiming.imageSourceHash(md5.toUpperCase()),
+                "getter-returned uppercase MD5 is normalized");
+        assertEquals(md5, CaptureTiming.imageSourceHash("file:/emoji/" + md5 + ".gif"),
+                "hash-named GIF path provides a lookup key");
+        assertEquals(md5, CaptureTiming.imageSourceHash("content://emoji/" + md5 + ".webp?v=1"),
+                "provider source supports hashed leaf names");
+        assertNull(CaptureTiming.imageSourceHash("prefix" + md5), "reject embedded hashes");
+        assertNull(CaptureTiming.imageSourceHash(md5 + ".png"), "do not derive animation from thumbnails");
+        assertNull(CaptureTiming.imageSourceHash("0123456789abcdef0123456789abcdeg"), "reject non-hex");
+        assertNull(CaptureTiming.imageSourceHash(null), "null source");
+    }
+
+    private static void testStickerMetadata() {
+        String hash = "0123456789abcdef0123456789abcdef";
+        assertEquals(hash, CaptureTiming.weChatEmojiHash(
+                "<msg><emoji md5=\"" + hash.toUpperCase() + "\" type=\"2\"/></msg>"),
+                "message XML emoji hash reaches source lookup");
+        assertEquals(hash, CaptureTiming.weChatEmojiHash("<emoji\n md5 = '" + hash + "' />"),
+                "single quotes and XML whitespace");
+        assertNull(CaptureTiming.weChatEmojiHash("<msg md5=\"" + hash + "\"/>"),
+                "other message hashes must not select a sticker");
+        assertNull(CaptureTiming.weChatEmojiHash("<emoji thumbmd5=\"" + hash + "\"/>"),
+                "thumbnail hash must not replace the animation hash");
+        assertNull(CaptureTiming.weChatEmojiHash("<emojilist md5=\"" + hash + "\"/>"),
+                "only the emoji element is accepted");
+        byte[] digest = new byte[]{1,35,69,103,(byte)137,(byte)171,(byte)205,(byte)239,
+                1,35,69,103,(byte)137,(byte)171,(byte)205,(byte)239};
+        assertEquals(hash, CaptureTiming.binaryImageHash(digest), "binary MD5 including signed bytes");
+        assertNull(CaptureTiming.binaryImageHash(new byte[15]), "truncated MD5 rejected");
+        Object payload = new Object();
+        java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
+        map.put("emoji", payload);
+        Object[] mapped = CaptureTiming.imageMetadataValues(map, 16);
+        assertTrue(mapped.length == 1 && mapped[0] == payload, "map yields payload values");
+        Object[] listed = CaptureTiming.imageMetadataValues(java.util.Arrays.asList(payload), 16);
+        assertTrue(listed.length == 1 && listed[0] == payload, "element list yields message payload");
+        assertEquals(1, CaptureTiming.imageMetadataValues(new Object[]{payload, null}, 1).length,
+                "array traversal respects its bound");
+        assertEquals(0, CaptureTiming.imageMetadataValues(map, 0).length, "zero traversal budget");
+        assertEquals(0, CaptureTiming.imageMetadataValues(payload, 16).length, "no arbitrary objects");
+        Object[] many = new Object[30];
+        assertEquals(16, CaptureTiming.imageMetadataValues(many, 100).length, "hard traversal cap");
+    }
+
+    private static void testAnimationUrlScoring() {
+        assertEquals(80, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a.gif"),
+                "gif extension and keyword both score");
+        assertEquals(45, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a.webp"),
+                "animated webp extension");
+        assertEquals(45, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a.heic"),
+                "heic extension");
+        assertEquals(30, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a?from=live"),
+                "live substring anywhere in URL");
+        assertEquals(30, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/motion"),
+                "motion keyword");
+        assertEquals(10, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a"),
+                "plain URL gets only base");
+        assertEquals(5, CaptureTiming.scoreAnimationUrl("https://cdn.example.com/a.png"),
+                "static png receives the penalty");
+        assertEquals(0, CaptureTiming.scoreAnimationUrl(null), "null URL scores zero");
+        assertEquals(0, CaptureTiming.scoreAnimationUrl(""), "empty URL scores zero");
+
+        assertEquals("https://cdn.example.com/a.gif",
+                CaptureTiming.normalizeAnimationUrlCandidate("  https://cdn.example.com/a.gif "),
+                "normalize trims a valid https URL");
+        assertEquals("https://cdn.example.com/a.gif",
+                CaptureTiming.normalizeAnimationUrlCandidate("//cdn.example.com/a.gif"),
+                "protocol-relative URL gets https:");
+        assertNull(CaptureTiming.normalizeAnimationUrlCandidate(null), "null candidate");
+        assertNull(CaptureTiming.normalizeAnimationUrlCandidate("not-a-url"), "no scheme rejected");
+        assertNull(CaptureTiming.normalizeAnimationUrlCandidate("https://nodot"), "dotted host required");
+        assertNull(CaptureTiming.normalizeAnimationUrlCandidate("http://"), "too short rejected");
+        assertTrue(CaptureTiming.URL_SCORE_GIF_EXTENSION == 50, "OPPO scoring constant");
+        assertTrue(CaptureTiming.URL_SCORE_SOURCE_URI_METHOD == 110, "OPPO source bonus constant");
+        assertTrue(CaptureTiming.MAX_URL_CANDIDATES == 8, "OPPO candidate cap");
+    }
+
+    private static void testAnimatedHeifSequenceHead() {
+        byte[] douyin = new byte[]{0, 0, 0, 0x18, 'f', 't', 'y', 'p',
+                'm', 's', 'f', '1', 0, 0, 0, 0, 'm', 's', 'f', '1', 'h', 'e', 'v', 'c'};
+        assertTrue(CaptureTiming.isAnimatedHeifSequenceHead(douyin),
+                "Douyin sticker_heif ftyp msf1 is an image sequence");
+        byte[] still = new byte[]{0, 0, 0, 0x18, 'f', 't', 'y', 'p',
+                'm', 'i', 'f', '1', 0, 0, 0, 0, 'm', 'i', 'f', '1', 'h', 'e', 'i', 'c'};
+        assertTrue(!CaptureTiming.isAnimatedHeifSequenceHead(still), "still HEIC is not a sequence");
+        assertTrue(!CaptureTiming.isAnimatedHeifSequenceHead(null), "null header");
+        assertTrue(!CaptureTiming.isAnimatedHeifSequenceHead(new byte[]{1, 2, 3}), "short header");
+    }
+
+    private static void testEncodedImageSelection() {
+        assertTrue(CaptureTiming.preferEncodedImage(4000, 3000, 400000, 360L * 270, 80000),
+                "full image beats larger-byte thumbnail");
+        assertTrue(!CaptureTiming.preferEncodedImage(360, 270, 900000, 4000L * 3000, 400000),
+                "file bytes alone must not select a thumbnail");
+        assertTrue(CaptureTiming.preferEncodedImage(4000, 3000, 900000, 4000L * 3000, 400000),
+                "prefer more encoded data at equal resolution");
+        assertTrue(!CaptureTiming.preferEncodedImage(-1, -1, 900000, 0, 0),
+                "unreadable bounds rejected");
+        assertTrue(!CaptureTiming.preferEncodedImage(4000, 3000, 0, 0, 0),
+                "empty source rejected");
+        assertTrue(CaptureTiming.preferEncodedImage(70000, 70000, 1, 0, 0),
+                "pixel count must not overflow an int");
     }
 
     private static void assertTrue(boolean cond, String msg) {

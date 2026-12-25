@@ -1,6 +1,6 @@
 package com.github.leaf.hyperportal.system;
 
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import io.github.libxposed.api.XposedInterface;
@@ -26,6 +26,7 @@ public final class HyperPortalEntry extends XposedModule {
 
     private static final String TAG = "HyperPortal";
     private boolean mSystemUiProcess;
+    private boolean mSystemServerProcess;
     /**
      * Hot-reload breadcrumbs must be readable from logcat: {@code log()} routes
      * through libxposed, which may only reach the manager, and whether a reload
@@ -35,7 +36,7 @@ public final class HyperPortalEntry extends XposedModule {
     private volatile String mProcessName;
 
     private static void trace(String message) {
-        Log.println(Log.INFO, RELOAD_TAG, message);
+        PortalLog.println(PortalLog.INFO, RELOAD_TAG, message);
     }
 
     @Override
@@ -43,16 +44,17 @@ public final class HyperPortalEntry extends XposedModule {
         super.onModuleLoaded(param);
         mProcessName = param.getProcessName();
         mSystemUiProcess = "com.android.systemui".equals(param.getProcessName());
+        mSystemServerProcess = param.isSystemServer();
         trace("onModuleLoaded process=" + param.getProcessName()
                 + " isSystemServer=" + param.isSystemServer());
-        log(Log.INFO, TAG, "onModuleLoaded process=" + param.getProcessName()
+        if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onModuleLoaded process=" + param.getProcessName()
                 + " isSystemServer=" + param.isSystemServer());
     }
 
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         super.onSystemServerStarting(param);
-        log(Log.INFO, TAG, "onSystemServerStarting: injecting 3D tilt hook into system_server");
+        if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onSystemServerStarting: injecting 3D tilt hook into system_server");
         PortalSystemModule.initSystemServer(this, param);
     }
 
@@ -60,10 +62,10 @@ public final class HyperPortalEntry extends XposedModule {
     public void onPackageLoaded(PackageLoadedParam param) {
         super.onPackageLoaded(param);
         if ("com.android.systemui".equals(param.getPackageName())) {
-            log(Log.INFO, TAG, "onPackageLoaded: injecting Aurora Glow & Bottom Shelf into SystemUI");
+            if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onPackageLoaded: injecting Aurora Glow & Bottom Shelf into SystemUI");
             PortalSystemUiModule.initSystemUi(this, param);
         } else if ("com.xiaomi.aicr".equals(param.getPackageName())) {
-            log(Log.INFO, TAG, "onPackageLoaded: allowing HyperPortal OCR in AICR");
+            if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onPackageLoaded: allowing HyperPortal OCR in AICR");
             AicrAccessHook.init(this, param);
         }
     }
@@ -71,10 +73,11 @@ public final class HyperPortalEntry extends XposedModule {
     @Override
     public boolean onHotReloading(@NonNull HotReloadingParam param) {
         trace("onHotReloading extras=" + param.getExtras());
-        log(Log.INFO, TAG, "onHotReloading: hot reload requested for HyperPortal");
+        if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onHotReloading: hot reload requested for HyperPortal");
         // dispose() is terminal (it shuts sBgExecutor down for good), so a hot
         // reload must use the reloadable teardown path instead.
-        PortalSystemUiModule.teardownForHotReload();
+        if (mSystemUiProcess) PortalSystemUiModule.teardownForHotReload();
+        if (mSystemServerProcess) PortalSystemModule.disposeSystemServer();
         return true;
     }
 
@@ -82,6 +85,7 @@ public final class HyperPortalEntry extends XposedModule {
     public void onHotReloaded(@NonNull HotReloadedParam param) {
         super.onHotReloaded(param);
         mSystemUiProcess = "com.android.systemui".equals(param.getProcessName());
+        mSystemServerProcess = param.isSystemServer();
         int oldHandles = 0;
         try {
             java.util.List<XposedInterface.HookHandle> handles = param.getOldHookHandles();
@@ -102,13 +106,15 @@ public final class HyperPortalEntry extends XposedModule {
         trace("onHotReloaded process=" + param.getProcessName()
                 + " isSystemServer=" + param.isSystemServer()
                 + " oldHandles=" + oldHandles);
-        log(Log.INFO, TAG, "onHotReloaded process=" + param.getProcessName()
+        if (PortalLog.isEnabled(PortalLog.INFO)) log(PortalLog.INFO, TAG, "onHotReloaded process=" + param.getProcessName()
                 + " isSystemServer=" + param.isSystemServer()
                 + " oldHandles=" + oldHandles);
         if (param.isSystemServer()) {
             PortalSystemModule.initSystemServer(this, null);
         } else if ("com.android.systemui".equals(param.getProcessName())) {
             PortalSystemUiModule.initSystemUi(this, null);
+        } else if (param.getProcessName() != null && param.getProcessName().startsWith("com.xiaomi.aicr")) {
+            AicrAccessHook.initForHotReload(this);
         }
         trace("onHotReloaded hooks reinstalled");
     }

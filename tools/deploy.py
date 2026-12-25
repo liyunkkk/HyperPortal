@@ -89,6 +89,12 @@ def monitor_logs():
         "TopIslandAppBar:V",
         "TransferDockIsland:V",
         "TransferDockNativeIsland:V",
+        "TransferDockPanel:V",
+        "TransferDockFiles:V",
+        "HyperPortal/ViewCol:V",
+        "HyperPortal/ScreenRec:V",
+        "HyperPortal/ScreenRecAct:V",
+        "PortalFileProvider:V",
         "LSPosedFramework:I",
         "*:S"
     ]

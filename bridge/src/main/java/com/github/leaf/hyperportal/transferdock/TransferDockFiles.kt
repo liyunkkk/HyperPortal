@@ -4,9 +4,11 @@ package com.github.leaf.hyperportal.transferdock
 import android.content.Context
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Binder
 import android.os.ParcelFileDescriptor
-import android.provider.OpenableColumns
+import com.github.leaf.hyperportal.system.PortalFileMetadata
 import com.github.leaf.hyperportal.system.PortalSystemUiModule
+import com.github.leaf.hyperportal.util.PortalLog
 import java.io.FileNotFoundException
 
 private const val AUTHORITY = "com.android.systemui.fileprovider"
@@ -34,17 +36,20 @@ internal object TransferDockFiles {
         if (mode != "r") throw FileNotFoundException("Transfer dock files are read-only")
         val (_, file) = TransferDockManager.getInstance(context).storedItem(uri.lastPathSegment.orEmpty())
             ?: throw FileNotFoundException("Transfer dock file unavailable")
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        PortalLog.d("TransferDockFiles", "open uid=${Binder.getCallingUid()} size=${file.length()}")
+        return descriptor
     }
 
     @JvmStatic
     fun query(context: Context, uri: Uri, projection: Array<String>?): MatrixCursor {
-        val columns = (projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE))
-            .filter { it == OpenableColumns.DISPLAY_NAME || it == OpenableColumns.SIZE }
-        val cursor = MatrixCursor(columns.toTypedArray(), 1)
-        val (item, file) = TransferDockManager.getInstance(context).storedItem(uri.lastPathSegment.orEmpty())
-            ?: return cursor
-        cursor.addRow(columns.map { if (it == OpenableColumns.DISPLAY_NAME) item.title else file.length() })
+        val stored = TransferDockManager.getInstance(context).storedItem(uri.lastPathSegment.orEmpty())
+        val metadata = PortalFileMetadata.forQuery(uri.toString(), stored?.first?.title.orEmpty(),
+            stored?.second?.length() ?: 0L, projection)
+        val cursor = MatrixCursor(metadata.columns, 1)
+        if (stored != null) cursor.addRow(metadata.values)
+        PortalLog.d("TransferDockFiles", "query uid=${Binder.getCallingUid()} " +
+            "projection=${projection?.contentToString()} columns=${metadata.columns.contentToString()}")
         return cursor
     }
 

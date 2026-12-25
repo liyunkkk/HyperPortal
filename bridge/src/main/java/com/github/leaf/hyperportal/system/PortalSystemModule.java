@@ -27,7 +27,7 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 import android.view.SurfaceControl;
 
 import java.lang.reflect.Field;
@@ -80,6 +80,26 @@ public final class PortalSystemModule {
                     "com.github.leaf.hyperportal",
                     "com.dragshare.portal"));
     private static final ExecutorService sNotifyExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService sScreenRecExecutor = Executors.newSingleThreadExecutor();
+    private static final String ACTION_CAPTURE_SCREEN_FOR_RECOGNITION =
+            "com.github.leaf.hyperportal.ACTION_CAPTURE_SCREEN_FOR_RECOGNITION";
+    private static final String ACTION_LAUNCH_XIAOAI_SCREEN_TRANSLATE =
+            "com.github.leaf.hyperportal.ACTION_LAUNCH_XIAOAI_SCREEN_TRANSLATE";
+    private static final String XIAOAI_PACKAGE = "com.miui.voiceassist";
+    private static final String XIAOAI_VOICE_SERVICE =
+            "com.xiaomi.voiceassistant.VoiceService";
+    private static final String MIUI_HOME_PACKAGE = "com.miui.home";
+    private static final String PROVIDER_METHOD_PREPARE_CAPTURE = "prepareScreenCapture";
+    private static final String XIAOAI_TRANSLATION_RECEIVER =
+            "com.xiaomi.voiceassistant.lookout.translate.TranslationReceiver";
+    private static final String XIAOAI_ACTION_TRANSLATION =
+            "com.xiaomi.voiceassistant.ACTION_TRANSLATION";
+    private static final String ACTION_COLLECT_VIEW_SNAPSHOT =
+            "com.github.leaf.hyperportal.ACTION_COLLECT_VIEW_SNAPSHOT";
+    private static final String SCREENREC_ACTIVITY_CLASS =
+            "com.github.leaf.hyperportal.screenrec.ScreenRecognitionActivity";
+    private static volatile BroadcastReceiver sConfigReceiver;
+    private static volatile Context sConfigReceiverContext;
     /**
      * Full settings snapshot, pushed by system_server. Consumers must not treat
      * the per-event {@code position} extra of ACTION_DRAG_STATE as authoritative
@@ -93,8 +113,11 @@ public final class PortalSystemModule {
             "com.github.leaf.hyperportal.GRANT_SELFTEST";
 
     private static volatile XposedInterface sXposed;
+    private static final Object sLogLevelLock = new Object();
+    private static boolean sLogLevelConfigReceived;
 
     private static void log(int priority, String tag, String msg) {
+        if (!PortalLog.isEnabled(priority)) return;
         if (sXposed != null) {
             try {
                 sXposed.log(priority, tag, msg);
@@ -102,24 +125,25 @@ public final class PortalSystemModule {
             } catch (Throwable ignored) {
             }
         }
-        Log.println(priority, tag, msg);
+        PortalLog.println(priority, tag, msg);
     }
 
     private static void log(int priority, String tag, String msg, Throwable tr) {
+        if (!PortalLog.isEnabled(priority)) return;
         if (sXposed != null) {
             try {
-                sXposed.log(priority, tag, msg + "\n" + Log.getStackTraceString(tr));
+                sXposed.log(priority, tag, msg + "\n" + PortalLog.getStackTraceString(tr));
                 return;
             } catch (Throwable ignored) {
             }
         }
-        Log.println(priority, tag, msg);
+        PortalLog.println(priority, tag, msg);
     }
 
     public static void initSystemServer(XposedInterface xposed, io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam param) {
         sXposed = xposed;
         sSystemClassLoader = resolveSystemClassLoader();
-        log(Log.INFO, TAG, "onSystemServerStarting cl=" + sSystemClassLoader);
+        log(PortalLog.INFO, TAG, "onSystemServerStarting cl=" + sSystemClassLoader);
         installHooks(sSystemClassLoader);
         preloadWallpaperBitmap();
     }
@@ -132,6 +156,7 @@ public final class PortalSystemModule {
     private static volatile int sCachedCornerHeight = -1;
     private static volatile float[] sCachedCornerRadii;
     private static volatile Bitmap sWallpaperBitmap;
+    private static volatile byte[] sWallpaperJpegBytes;
     private static volatile SurfaceControl sWallpaperSurface;
     private static volatile float sProgress = 0f;
     private static volatile float sTargetProgress = 0f;
@@ -142,6 +167,8 @@ public final class PortalSystemModule {
     private static volatile float sDragStartX = -1f;
     private static volatile float sDragStartY = -1f;
     private static volatile String sTriggerPosition = "bottom";
+    private static volatile String sActiveTriggerPosition;
+    private static final DualEdgeTrigger sDualEdgeTrigger = new DualEdgeTrigger();
     private static volatile boolean sTickerRunning;
     private static volatile ClassLoader sSystemClassLoader;
     private static volatile Context sSystemContext;
@@ -156,6 +183,10 @@ public final class PortalSystemModule {
      */
     private static volatile boolean sSameWindowGuard = true;
     private static volatile boolean sColorosConsumeAnim = true;
+    private static volatile boolean sScreenRecNavLongPress = false;
+    private static volatile boolean sScreenRecNavDoubleClick = false;
+    private static volatile long sLastNavScreenRecTriggerMs = 0L;
+    private static volatile boolean sNavGestureHookInstalled = false;
     private static volatile boolean sLoggedGateOverride = false;
     private static volatile Object sWms;
     private static volatile String sDragSourcePackage;
@@ -210,15 +241,15 @@ public final class PortalSystemModule {
                 candidates.add(sSystemContext.getClassLoader());
             }
         } catch (Throwable throwable) {
-            Log.i(TAG, "system context classloader unavailable: " + throwable);
+            PortalLog.i(TAG, "system context classloader unavailable: " + throwable);
         }
         for (ClassLoader candidate : candidates) {
             try {
                 Class<?> type = Class.forName("com.android.server.wm.DragDropController", false, candidate);
-                Log.i(TAG, "DragDropController found via " + candidate + " -> " + type);
+                PortalLog.i(TAG, "DragDropController found via " + candidate + " -> " + type);
                 return candidate;
             } catch (Throwable throwable) {
-                Log.i(TAG, "classloader miss " + candidate + ": " + throwable);
+                PortalLog.i(TAG, "classloader miss " + candidate + ": " + throwable);
             }
         }
         return null;
@@ -230,39 +261,39 @@ public final class PortalSystemModule {
                 classLoader = resolveSystemClassLoader();
             }
             Class<?> controller = Class.forName("com.android.server.wm.DragDropController", false, classLoader);
-            log(Log.INFO, TAG, "DragDropController=" + controller.getName());
+            log(PortalLog.INFO, TAG, "DragDropController=" + controller.getName());
             for (Method method : controller.getDeclaredMethods()) {
                 String name = method.getName();
                 if ("performDrag".equals(name)) {
                     sXposed.hook(method).setId("ddc-performDrag").intercept(PortalSystemModule::onPerformDrag);
-                    log(Log.INFO, TAG, "hooked performDrag " + method);
+                    log(PortalLog.INFO, TAG, "hooked performDrag " + method);
                 } else if ("handleMotionEvent".equals(name)) {
                     sXposed.hook(method).setId("ddc-handleMotionEvent").intercept(PortalSystemModule::onHandleMotion);
-                    log(Log.INFO, TAG, "hooked handleMotionEvent " + method);
+                    log(PortalLog.INFO, TAG, "hooked handleMotionEvent " + method);
                 } else if ("onDragStateClosedLocked".equals(name)) {
                     sXposed.hook(method).setId("ddc-onDragStateClosed").intercept(PortalSystemModule::onDragClosed);
-                    log(Log.INFO, TAG, "hooked onDragStateClosedLocked " + method);
+                    log(PortalLog.INFO, TAG, "hooked onDragStateClosedLocked " + method);
                 } else if ("reportDropResult".equals(name) && method.getParameterCount() == 2) {
                     sXposed.hook(method).setId("ddc-reportDropResult").intercept(PortalSystemModule::onReportDropResult);
-                    log(Log.INFO, TAG, "hooked reportDropResult " + method);
+                    log(PortalLog.INFO, TAG, "hooked reportDropResult " + method);
                 }
             }
             Class<?> dragState = Class.forName("com.android.server.wm.DragState", false, classLoader);
             for (Method method : dragState.getDeclaredMethods()) {
                 if ("updateDragSurfaceLocked".equals(method.getName())) {
                     sXposed.hook(method).setId("drag-updateSurface").intercept(PortalSystemModule::onHandleMotion);
-                    log(Log.INFO, TAG, "hooked updateDragSurfaceLocked " + method);
+                    log(PortalLog.INFO, TAG, "hooked updateDragSurfaceLocked " + method);
                 } else if ("reportDropWindowLock".equals(method.getName())
                         && method.getParameterCount() == 5) {
                     // Release-time gate: runs before ACTION_DROP is dispatched,
                     // so returning false here means the target window never sees
                     // the drop (and cannot consume it as "send").
                     sXposed.hook(method).setId("drag-reportDropWindow").intercept(PortalSystemModule::onReportDropWindowLock);
-                    log(Log.INFO, TAG, "hooked reportDropWindowLock " + method);
+                    log(PortalLog.INFO, TAG, "hooked reportDropWindowLock " + method);
                 } else if ("endDragLocked".equals(method.getName())
                         && method.getParameterCount() == 2) {
                     sXposed.hook(method).setId("drag-endDragLocked").intercept(PortalSystemModule::onEndDragLocked);
-                    log(Log.INFO, TAG, "hooked endDragLocked " + method);
+                    log(PortalLog.INFO, TAG, "hooked endDragLocked " + method);
                 }
             }
 
@@ -272,9 +303,10 @@ public final class PortalSystemModule {
             installContentExtensionGateHook(classLoader);
             installUriGrantWhitelistHook(classLoader);
             installUriGrantGateHook(classLoader);
+            installNavGestureHook(classLoader);
             scheduleInitialConfigLoad();
         } catch (Throwable throwable) {
-            log(Log.ERROR, TAG, "installHooks failed", throwable);
+            log(PortalLog.ERROR, TAG, "installHooks failed", throwable);
         }
     }
 
@@ -293,17 +325,28 @@ public final class PortalSystemModule {
      * frozen. Load it once at startup, then keep it fresh through
      * ACTION_CONFIG_CHANGED and the per-drag query.
      */
+    private static boolean isActivityServiceReady() {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            return sm.getMethod("getService", String.class).invoke(null, "activity") != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static void scheduleInitialConfigLoad() {
         Thread thread = new Thread(() -> {
             for (int attempt = 0; attempt < 120; attempt++) {
                 try {
                     Context ctx = obtainSystemContext();
-                    if (ctx != null) {
+                    if (ctx != null && isActivityServiceReady()) {
                         sSystemContext = ctx;
                         ensureConfigReceiver(ctx);
-                        queryConfigAsync(ctx);
-                        log(Log.INFO, TAG, "config channel ready after " + attempt + " attempt(s)");
-                        return;
+                        if (sReceiverRegistered) {
+                            queryConfigAsync(ctx);
+                            log(PortalLog.INFO, TAG, "config channel ready after " + attempt + " attempt(s)");
+                            return;
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -313,7 +356,7 @@ public final class PortalSystemModule {
                     return;
                 }
             }
-            log(Log.WARN, TAG, "config channel unavailable: no system context");
+            log(PortalLog.WARN, TAG, "config channel unavailable: receiver registration did not succeed");
         }, "HyperPortalConfig");
         thread.setDaemon(true);
         thread.start();
@@ -387,18 +430,18 @@ public final class PortalSystemModule {
                     sXposed.hook(method)
                             .setId("am-stub-ignoreSpecifiedAuthority")
                             .intercept(PortalSystemModule::onIgnoreSpecifiedAuthority);
-                    log(Log.INFO, TAG, "hooked ignoreSpecifiedAuthority, whitelist="
+                    log(PortalLog.INFO, TAG, "hooked ignoreSpecifiedAuthority, whitelist="
                             + GRANT_WHITELIST_AUTHORITIES);
-                    Log.println(Log.INFO, "HyperPortalHotReload",
+                    PortalLog.println(PortalLog.INFO, "HyperPortalHotReload",
                             "hooked ignoreSpecifiedAuthority, whitelist=" + GRANT_WHITELIST_AUTHORITIES);
                     return;
                 }
             }
-            log(Log.WARN, TAG, "ignoreSpecifiedAuthority missing; system-uid uri grants stay blocked");
-            Log.println(Log.WARN, "HyperPortalHotReload", "ignoreSpecifiedAuthority missing");
+            log(PortalLog.WARN, TAG, "ignoreSpecifiedAuthority missing; system-uid uri grants stay blocked");
+            PortalLog.println(PortalLog.WARN, "HyperPortalHotReload", "ignoreSpecifiedAuthority missing");
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "ignoreSpecifiedAuthority hook unavailable", throwable);
-            Log.println(Log.WARN, "HyperPortalHotReload",
+            log(PortalLog.WARN, TAG, "ignoreSpecifiedAuthority hook unavailable", throwable);
+            PortalLog.println(PortalLog.WARN, "HyperPortalHotReload",
                     "ignoreSpecifiedAuthority hook unavailable: " + throwable);
         }
     }
@@ -407,8 +450,8 @@ public final class PortalSystemModule {
         List<Object> args = chain.getArgs();
         Object authority = args.isEmpty() ? null : args.get(0);
         if (authority instanceof String && GRANT_WHITELIST_AUTHORITIES.contains((String) authority)) {
-            log(Log.INFO, TAG, "system-uid uri grant allowed for " + authority);
-            Log.println(Log.INFO, "HyperPortalHotReload", "system-uid uri grant allowed for " + authority);
+            log(PortalLog.INFO, TAG, "system-uid uri grant allowed for " + authority);
+            PortalLog.println(PortalLog.INFO, "HyperPortalHotReload", "system-uid uri grant allowed for " + authority);
             return Boolean.TRUE;
         }
         return chain.proceed();
@@ -444,16 +487,16 @@ public final class PortalSystemModule {
                 }
             }
             if (hooked > 0) {
-                log(Log.INFO, TAG, "hooked checkGrantUriPermissionUnlocked x" + hooked);
-                Log.println(Log.INFO, "HyperPortalHotReload",
+                log(PortalLog.INFO, TAG, "hooked checkGrantUriPermissionUnlocked x" + hooked);
+                PortalLog.println(PortalLog.INFO, "HyperPortalHotReload",
                         "hooked checkGrantUriPermissionUnlocked x" + hooked);
                 return;
             }
-            log(Log.WARN, TAG, "checkGrantUriPermissionUnlocked not found");
-            Log.println(Log.WARN, "HyperPortalHotReload", "checkGrantUriPermissionUnlocked not found");
+            log(PortalLog.WARN, TAG, "checkGrantUriPermissionUnlocked not found");
+            PortalLog.println(PortalLog.WARN, "HyperPortalHotReload", "checkGrantUriPermissionUnlocked not found");
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "checkGrantUriPermissionUnlocked hook unavailable", throwable);
-            Log.println(Log.WARN, "HyperPortalHotReload",
+            log(PortalLog.WARN, TAG, "checkGrantUriPermissionUnlocked hook unavailable", throwable);
+            PortalLog.println(PortalLog.WARN, "HyperPortalHotReload",
                     "checkGrantUriPermissionUnlocked hook unavailable: " + throwable);
         }
     }
@@ -468,11 +511,15 @@ public final class PortalSystemModule {
             if (authority != null
                     && GRANT_WHITELIST_AUTHORITIES.contains(authority)
                     && isCoreUid(((Integer) args.get(0)).intValue())) {
-                int targetUid = resolveTargetUid(args.get(1));
+                // The framework already resolves the target user's uid (the
+                // final argument). Preserve it for cloned-app grants instead
+                // of always substituting the user-0 package's uid.
+                int targetUid = args.get(4) instanceof Integer ? (Integer) args.get(4) : -1;
+                if (targetUid < 0) targetUid = resolveTargetUid(args.get(1));
                 if (targetUid >= 0) {
-                    log(Log.INFO, TAG, "system-uid uri grant allowed for " + authority
+                    log(PortalLog.INFO, TAG, "system-uid uri grant allowed for " + authority
                             + " -> " + args.get(1) + " (" + targetUid + ")");
-                    Log.println(Log.INFO, "HyperPortalHotReload",
+                    PortalLog.println(PortalLog.INFO, "HyperPortalHotReload",
                             "system-uid uri grant allowed for " + authority);
                     return targetUid;
                 }
@@ -525,21 +572,21 @@ public final class PortalSystemModule {
                     sXposed.hook(method)
                             .setId("zygote-sendArgs")
                             .intercept(PortalSystemModule::onZygoteSendArgs);
-                    log(Log.INFO, TAG, "hooked ZygoteProcess.zygoteSendArgsAndGetResult: " + method);
+                    log(PortalLog.INFO, TAG, "hooked ZygoteProcess.zygoteSendArgsAndGetResult: " + method);
                 } else if ("attemptZygoteSendArgsAndGetResult".equals(name)) {
                     sXposed.hook(method)
                             .setId("zygote-attemptSendArgs")
                             .intercept(PortalSystemModule::onAttemptZygoteSendArgs);
-                    log(Log.INFO, TAG, "hooked ZygoteProcess.attemptZygoteSendArgsAndGetResult: " + method);
+                    log(PortalLog.INFO, TAG, "hooked ZygoteProcess.attemptZygoteSendArgsAndGetResult: " + method);
                 } else if ("startViaZygote".equals(name)) {
                     sXposed.hook(method)
                             .setId("zygote-startViaZygote")
                             .intercept(PortalSystemModule::onStartViaZygote);
-                    log(Log.INFO, TAG, "hooked ZygoteProcess.startViaZygote: " + method);
+                    log(PortalLog.INFO, TAG, "hooked ZygoteProcess.startViaZygote: " + method);
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "hook ZygoteProcess failed", t);
+            log(PortalLog.WARN, TAG, "hook ZygoteProcess failed", t);
         }
 
         try {
@@ -549,11 +596,11 @@ public final class PortalSystemModule {
                     sXposed.hook(method)
                             .setId("mmac-getSeInfo")
                             .intercept(PortalSystemModule::onGetSeInfo);
-                    log(Log.INFO, TAG, "hooked SELinuxMMAC.getSeInfo: " + method);
+                    log(PortalLog.INFO, TAG, "hooked SELinuxMMAC.getSeInfo: " + method);
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "hook SELinuxMMAC failed", t);
+            log(PortalLog.WARN, TAG, "hook SELinuxMMAC failed", t);
         }
     }
 
@@ -565,7 +612,7 @@ public final class PortalSystemModule {
                 if (msgStr.contains("com.miui.contentcatcher") || (msgStr.contains("--setuid=1000\n") && msgStr.contains("--seinfo=default"))) {
                     String fixed = msgStr.replaceAll("--seinfo=[^\r\n]+", "--seinfo=platform");
                     if (!fixed.equals(msgStr)) {
-                        log(Log.INFO, TAG, "onAttemptZygoteSendArgs: replaced seinfo with --seinfo=platform");
+                        log(PortalLog.INFO, TAG, "onAttemptZygoteSendArgs: replaced seinfo with --seinfo=platform");
                         Object[] newArgs = args.toArray();
                         newArgs[1] = fixed;
                         return chain.proceed(newArgs);
@@ -573,7 +620,7 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "onAttemptZygoteSendArgs inspect error", t);
+            log(PortalLog.WARN, TAG, "onAttemptZygoteSendArgs inspect error", t);
         }
         return chain.proceed();
     }
@@ -597,7 +644,7 @@ public final class PortalSystemModule {
                             for (int i = 0; i < list.size(); i++) {
                                 String s = list.get(i);
                                 if (s != null && s.startsWith("--seinfo=") && !s.equals("--seinfo=platform")) {
-                                    log(Log.INFO, TAG, "onZygoteSendArgs: replacing " + s + " with --seinfo=platform");
+                                    log(PortalLog.INFO, TAG, "onZygoteSendArgs: replacing " + s + " with --seinfo=platform");
                                     list.set(i, "--seinfo=platform");
                                 }
                             }
@@ -606,7 +653,7 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "onZygoteSendArgs inspect error", t);
+            log(PortalLog.WARN, TAG, "onZygoteSendArgs inspect error", t);
         }
         return chain.proceed();
     }
@@ -630,7 +677,7 @@ public final class PortalSystemModule {
                         if (a instanceof String) {
                             String s = (String) a;
                             if (s.startsWith("default:") || s.equals("default")) {
-                                log(Log.INFO, TAG, "onStartViaZygote: replacing arg[" + i + "] " + s + " -> platform");
+                                log(PortalLog.INFO, TAG, "onStartViaZygote: replacing arg[" + i + "] " + s + " -> platform");
                                 newArgs[i] = "platform";
                                 modified = true;
                             }
@@ -642,7 +689,7 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "onStartViaZygote inspect error", t);
+            log(PortalLog.WARN, TAG, "onStartViaZygote inspect error", t);
         }
         return chain.proceed();
     }
@@ -656,14 +703,14 @@ public final class PortalSystemModule {
                     if (arg == null) continue;
                     String s = arg.toString();
                     if (s != null && s.contains("com.miui.contentcatcher")) {
-                        log(Log.INFO, TAG, "SELinuxMMAC.getSeInfo: overriding " + orig + " -> platform for " + s);
+                        log(PortalLog.INFO, TAG, "SELinuxMMAC.getSeInfo: overriding " + orig + " -> platform for " + s);
                         return "platform";
                     }
                     try {
                         Method getPkg = arg.getClass().getMethod("getPackageName");
                         Object pkg = getPkg.invoke(arg);
                         if ("com.miui.contentcatcher".equals(pkg)) {
-                            log(Log.INFO, TAG, "SELinuxMMAC.getSeInfo: overriding " + orig + " -> platform for " + pkg);
+                            log(PortalLog.INFO, TAG, "SELinuxMMAC.getSeInfo: overriding " + orig + " -> platform for " + pkg);
                             return "platform";
                         }
                     } catch (Throwable ignored) {
@@ -671,7 +718,7 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "onGetSeInfo inspect error", t);
+            log(PortalLog.WARN, TAG, "onGetSeInfo inspect error", t);
         }
         return orig;
     }
@@ -695,12 +742,12 @@ public final class PortalSystemModule {
                         sXposed.hook(method)
                                 .setId("appsfilter-shouldFilterApplication-" + method.getParameterCount())
                                 .intercept(PortalSystemModule::onShouldFilterApplication);
-                        log(Log.INFO, TAG, "hooked AppsFilter.shouldFilterApplication: " + method);
+                        log(PortalLog.INFO, TAG, "hooked AppsFilter.shouldFilterApplication: " + method);
                     }
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "installAppsFilterHooks failed", t);
+            log(PortalLog.WARN, TAG, "installAppsFilterHooks failed", t);
         }
     }
 
@@ -736,7 +783,7 @@ public final class PortalSystemModule {
                 }
             }
             if (securityManager == null) {
-                log(Log.WARN, TAG, "SecurityManagerService class not found");
+                log(PortalLog.WARN, TAG, "SecurityManagerService class not found");
                 return;
             }
             for (Method method : securityManager.getDeclaredMethods()) {
@@ -745,13 +792,13 @@ public final class PortalSystemModule {
                     sXposed.hook(method)
                             .setId("security-getContentExtensionEnabled")
                             .intercept(PortalSystemModule::onGetContentExtensionEnabled);
-                    log(Log.INFO, TAG, "hooked SecurityManagerService.getContentExtensionEnabled");
+                    log(PortalLog.INFO, TAG, "hooked SecurityManagerService.getContentExtensionEnabled");
                     return;
                 }
             }
-            log(Log.WARN, TAG, "SecurityManagerService.getContentExtensionEnabled not found");
+            log(PortalLog.WARN, TAG, "SecurityManagerService.getContentExtensionEnabled not found");
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "installContentExtensionGateHook failed", throwable);
+            log(PortalLog.WARN, TAG, "installContentExtensionGateHook failed", throwable);
         }
     }
 
@@ -764,7 +811,7 @@ public final class PortalSystemModule {
         }
         if (!sLoggedGateOverride) {
             sLoggedGateOverride = true;
-            log(Log.INFO, TAG, "AES content extension gate forced on for app uid=" + callingUid);
+            log(PortalLog.INFO, TAG, "AES content extension gate forced on for app uid=" + callingUid);
         }
         return Boolean.TRUE;
     }
@@ -790,7 +837,7 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "onShouldFilterApplication error", t);
+            log(PortalLog.WARN, TAG, "onShouldFilterApplication error", t);
         }
         return chain.proceed();
     }
@@ -821,6 +868,8 @@ public final class PortalSystemModule {
             sDragActive = true;
             sDragStartX = -1f;
             sDragStartY = -1f;
+            sActiveTriggerPosition = null;
+            sDualEdgeTrigger.reset();
             sProgress = 0f;
             sTargetProgress = 0f;
             sCurrentState = 1; // Drag started: Phase 1 (Glow mode)
@@ -842,7 +891,7 @@ public final class PortalSystemModule {
             sTask = task;
             if (task != null) {
                 sTaskSurface = (SurfaceControl) getField(task, "mSurfaceControl");
-                log(Log.INFO, TAG, "our drag started target task=" + task
+                log(PortalLog.INFO, TAG, "our drag started target task=" + task
                         + " surface=" + sTaskSurface + " tilt=" + sTiltAllowed
                         + " source=" + sDragSourcePackage);
                 if (sTiltAllowed) {
@@ -850,7 +899,7 @@ public final class PortalSystemModule {
                 }
             } else {
                 sTaskSurface = null;
-                log(Log.WARN, TAG, "our drag started but no valid fullscreen task found"
+                log(PortalLog.WARN, TAG, "our drag started but no valid fullscreen task found"
                         + " tilt=" + sTiltAllowed + " source=" + sDragSourcePackage);
             }
 
@@ -860,7 +909,7 @@ public final class PortalSystemModule {
                 queryConfigAsync(sSystemContext);
             }
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "onPerformDrag inspect failed", throwable);
+            log(PortalLog.WARN, TAG, "onPerformDrag inspect failed", throwable);
         }
         return chain.proceed();
     }
@@ -914,7 +963,7 @@ public final class PortalSystemModule {
             }
             return null;
         } catch (Throwable throwable) {
-            log(Log.DEBUG, TAG, "findWindowState failed: " + throwable);
+            log(PortalLog.DEBUG, TAG, "findWindowState failed: " + throwable);
             return null;
         }
     }
@@ -947,7 +996,7 @@ public final class PortalSystemModule {
             Object pkg = getField(attrs, "packageName");
             return pkg == null ? null : String.valueOf(pkg);
         } catch (Throwable throwable) {
-            log(Log.DEBUG, TAG, "resolveDragSourcePackage failed: " + throwable);
+            log(PortalLog.DEBUG, TAG, "resolveDragSourcePackage failed: " + throwable);
             return null;
         }
     }
@@ -988,7 +1037,7 @@ public final class PortalSystemModule {
                         // Mode 1 = FULLSCREEN, ActType 1 = STANDARD
                         if (mode == 1 && actType == 1) {
                             if (true) {
-                                log(Log.INFO, TAG, "resolved calling window task: " + task);
+                                log(PortalLog.INFO, TAG, "resolved calling window task: " + task);
                             }
                             return task;
                         }
@@ -996,7 +1045,7 @@ public final class PortalSystemModule {
                 }
             } catch (Throwable t) {
                 if (true) {
-                    log(Log.WARN, TAG, "resolve calling task failed: " + t);
+                    log(PortalLog.WARN, TAG, "resolve calling task failed: " + t);
                 }
             }
         }
@@ -1013,7 +1062,7 @@ public final class PortalSystemModule {
                         int actType = (Integer) invoke(fsTask, "getActivityType");
                         if (actType == 1) {
                             if (true) {
-                                log(Log.INFO, TAG, "resolved top fullscreen root task: " + fsTask);
+                                log(PortalLog.INFO, TAG, "resolved top fullscreen root task: " + fsTask);
                             }
                             return fsTask;
                         }
@@ -1021,7 +1070,7 @@ public final class PortalSystemModule {
                 }
             } catch (Throwable t) {
                 if (true) {
-                    log(Log.WARN, TAG, "resolve top fullscreen task failed: " + t);
+                    log(PortalLog.WARN, TAG, "resolve top fullscreen task failed: " + t);
                 }
             }
         }
@@ -1037,7 +1086,7 @@ public final class PortalSystemModule {
                         int actType = (Integer) invoke(task, "getActivityType");
                         if (mode == 1 && actType == 1) {
                             if (true) {
-                                log(Log.INFO, TAG, "resolved resumed task: " + task);
+                                log(PortalLog.INFO, TAG, "resolved resumed task: " + task);
                             }
                             return task;
                         }
@@ -1045,7 +1094,7 @@ public final class PortalSystemModule {
                 }
             } catch (Throwable t) {
                 if (true) {
-                    log(Log.WARN, TAG, "resolve resumed task failed: " + t);
+                    log(PortalLog.WARN, TAG, "resolve resumed task failed: " + t);
                 }
             }
         }
@@ -1054,25 +1103,15 @@ public final class PortalSystemModule {
     }
 
     private static Object onHandleMotion(XposedInterface.Chain chain) throws Throwable {
-        if (sDragActive && (sTaskSurface != null || "top".equals(sTriggerPosition))) {
+        // Overlay triggering is independent of whether the source task can tilt.
+        if (sDragActive) {
             try {
-                float x = 0f;
-                float y = 0f;
-                List<Object> args = chain.getArgs();
-                if (args != null) {
-                    if (args.size() >= 4 && args.get(2) instanceof Number && args.get(3) instanceof Number) {
-                        x = ((Number) args.get(2)).floatValue();
-                        y = ((Number) args.get(3)).floatValue();
-                    } else if (args.size() == 2 && args.get(0) instanceof Number && args.get(1) instanceof Number) {
-                        x = ((Number) args.get(0)).floatValue();
-                        y = ((Number) args.get(1)).floatValue();
-                    } else {
-                        try {
-                            y = ((Number) chain.getArg(3)).floatValue();
-                        } catch (Throwable ignored) {
-                        }
-                    }
+                DragMotionCoordinates motion = DragMotionCoordinates.from(chain.getArgs());
+                if (motion == null) {
+                    return chain.proceed();
                 }
+                float x = motion.x;
+                float y = motion.y;
                 int width = android.content.res.Resources.getSystem().getDisplayMetrics().widthPixels;
                 int height = android.content.res.Resources.getSystem().getDisplayMetrics().heightPixels;
 
@@ -1093,14 +1132,31 @@ public final class PortalSystemModule {
                     }
                     return chain.proceed();
                 }
-                boolean isRight = "right".equals(sTriggerPosition);
+                boolean isBoth = "both".equals(sTriggerPosition);
                 float enterFactor = sTriggerThreshold > 0f ? sTriggerThreshold : 0.76f;
                 float exitFactor = Math.max(0.40f, enterFactor - 0.06f);
+                String previousEdge = sActiveTriggerPosition;
+                DualEdgeTrigger.Result dualEdge = null;
+                if (isBoth) {
+                    dualEdge = sDualEdgeTrigger.update(x, width, enterFactor, dp(35), dp(10));
+                    sActiveTriggerPosition = dualEdge.edge;
+                }
+                boolean edgeChanged = isBoth && (sActiveTriggerPosition == null
+                        ? previousEdge != null : !sActiveTriggerPosition.equals(previousEdge));
+                boolean isRight = "right".equals(sTriggerPosition)
+                        || (isBoth && "right".equals(sActiveTriggerPosition));
+                boolean isLeft = isBoth && "left".equals(sActiveTriggerPosition);
+                if (isBoth && !isRight && !isLeft) {
+                    return chain.proceed();
+                }
 
                 boolean enterCondition;
                 boolean exitCondition;
 
-                if (isRight) {
+                if (isBoth) {
+                    enterCondition = dualEdge.expanded;
+                    exitCondition = !dualEdge.expanded;
+                } else if (isRight) {
                     float rightThreshold = width * enterFactor;
                     float exitThreshold = width * exitFactor;
                     if (sDragStartX >= rightThreshold) {
@@ -1139,18 +1195,22 @@ public final class PortalSystemModule {
                     newState = sCurrentState;
                 }
 
-                if (Math.abs(target - sTargetProgress) > 0.01f) {
+                if (edgeChanged || Math.abs(target - sTargetProgress) > 0.01f) {
+                    if (edgeChanged && sCurrentState == 2 && newState == 2 && sProgress > 0.01f) {
+                        // Avoid snapping directly from -12.5deg to +12.5deg on sparse cross-screen jumps.
+                        sProgress = 0f;
+                    }
                     sTargetProgress = target;
                     startTicker();
                 }
 
-                if (newState != sCurrentState) {
+                if (newState != sCurrentState || edgeChanged) {
                     sCurrentState = newState;
                     notifyPortalState(newState, x, y);
                     sLastNotifiedX = x;
                     sLastNotifiedY = y;
                 } else if (newState == 1) {
-                    float dist = isRight ? Math.abs(x - sLastNotifiedX) : Math.abs(y - sLastNotifiedY);
+                    float dist = (isRight || isLeft) ? Math.abs(x - sLastNotifiedX) : Math.abs(y - sLastNotifiedY);
                     if (dist > 25.0f) {
                         sLastNotifiedX = x;
                         sLastNotifiedY = y;
@@ -1159,7 +1219,7 @@ public final class PortalSystemModule {
                 }
             } catch (Throwable throwable) {
                 if (true) {
-                    log(Log.WARN, TAG, "onHandleMotion failed: " + throwable);
+                    log(PortalLog.WARN, TAG, "onHandleMotion failed: " + throwable);
                 }
             }
         }
@@ -1173,6 +1233,8 @@ public final class PortalSystemModule {
         sDragActive = false;
         sDragStartX = -1f;
         sDragStartY = -1f;
+        sDualEdgeTrigger.reset();
+        // Retain the physical side through the return-to-flat animation.
         sCurrentState = 0;
         sTargetProgress = 0f;
         startTicker();
@@ -1182,6 +1244,7 @@ public final class PortalSystemModule {
                 sProgress = 0f;
                 sTargetProgress = 0f;
                 applyTaskProgress(0f);
+                sActiveTriggerPosition = null;
                 if (sWallpaperSurface != null) {
                     removeSurface(sWallpaperSurface);
                     sWallpaperSurface = null;
@@ -1191,14 +1254,14 @@ public final class PortalSystemModule {
                 sTiltAllowed = true;
             }
         }, 300);
-        log(Log.INFO, TAG, "our drag closed, restoring");
+        log(PortalLog.INFO, TAG, "our drag closed, restoring");
         Object result = chain.proceed();
         try {
-            log(Log.INFO, TAG, "our drag closed cleanup wms=" + (sWms != null)
+            log(PortalLog.INFO, TAG, "our drag closed cleanup wms=" + (sWms != null)
                     + " source=" + sDragSourcePackage);
             dismissWeChatHandleWindows(sWms, sDragSourcePackage);
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "dismissWeChatHandleWindows failed: " + throwable);
+            log(PortalLog.WARN, TAG, "dismissWeChatHandleWindows failed: " + throwable);
         }
         sDragSourcePackage = null;
         return result;
@@ -1234,7 +1297,7 @@ public final class PortalSystemModule {
                     int width = ((Number) getField(attrs, "width")).intValue();
                     int height = ((Number) getField(attrs, "height")).intValue();
                     wechatWindows++;
-                    log(Log.INFO, TAG, "WeChat window type=" + type
+                    log(PortalLog.INFO, TAG, "WeChat window type=" + type
                             + " size=" + width + "x" + height
                             + " vis=" + getField(value, "mViewVisibility")
                             + " surface=" + getField(value, "mHasSurface"));
@@ -1251,7 +1314,7 @@ public final class PortalSystemModule {
                 } catch (Throwable ignored) {
                 }
             }
-            log(Log.INFO, TAG, "windowMap=" + ((Map<?, ?>) mapObject).size()
+            log(PortalLog.INFO, TAG, "windowMap=" + ((Map<?, ?>) mapObject).size()
                     + " WeChat windows=" + wechatWindows
                     + " panel candidates=" + targets.size()
                     + " source=" + sourcePackage);
@@ -1266,13 +1329,13 @@ public final class PortalSystemModule {
                     Object client = getField(target, "mClient");
                     Object binder = invoke(client, "asBinder");
                     invoke(session, "remove", binder);
-                    log(Log.INFO, TAG, "removed stale WeChat selection handle window");
+                    log(PortalLog.INFO, TAG, "removed stale WeChat selection handle window");
                 } catch (Throwable throwable) {
-                    log(Log.WARN, TAG, "remove WeChat handle failed: " + throwable);
+                    log(PortalLog.WARN, TAG, "remove WeChat handle failed: " + throwable);
                 }
             }
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "dismissWeChatHandleWindows inspect failed: " + throwable);
+            log(PortalLog.WARN, TAG, "dismissWeChatHandleWindows inspect failed: " + throwable);
         }
     }
 
@@ -1312,7 +1375,9 @@ public final class PortalSystemModule {
                 return chain.proceed();
             }
             ClipDescription description = ((ClipData) clipObject).getDescription();
-            if (description == null || description.filterMimeTypes(DRAG_MIME) == null) {
+            boolean dockDrag = description != null
+                    && description.filterMimeTypes(TransferDockContract.DRAG_MIME) != null;
+            if (!dockDrag && (description == null || description.filterMimeTypes(DRAG_MIME) == null)) {
                 return chain.proceed(); // not a HyperPortal drag
             }
             List<Object> args = chain.getArgs();
@@ -1323,6 +1388,17 @@ public final class PortalSystemModule {
             Object targetWin = findWindowByInputToken(wms, args.get(0));
             Object sourceWin = getField(dragState, "mDragWindow");
             if (targetWin == null || sourceWin == null) {
+                return chain.proceed();
+            }
+            if (dockDrag) {
+                // Native drag grants can end before the receiver's asynchronous
+                // image reader runs. Grant only the actual release target, before
+                // it receives ACTION_DROP, without pre-granting every share app.
+                try {
+                    grantNativeDockDropUris(dragState, (ClipData) clipObject, wms, sourceWin, targetWin);
+                } catch (Throwable failure) {
+                    log(PortalLog.WARN, TAG, "nativeDockDrop grant failed: " + failure);
+                }
                 return chain.proceed();
             }
             if (!isSameWindowOrPage(targetWin, sourceWin)) {
@@ -1336,7 +1412,7 @@ public final class PortalSystemModule {
                 return chain.proceed();
             }
 
-            log(Log.INFO, TAG, "same-window drop suppressed: "
+            log(PortalLog.INFO, TAG, "same-window drop suppressed: "
                     + (insideCircle ? "inside-circle" : "guard")
                     + " pkg=" + packageOf(targetWin) + " window=" + targetWin);
             // Same call sequence AOSP uses for "drop outside a valid window":
@@ -1345,9 +1421,48 @@ public final class PortalSystemModule {
             invoke(dragState, "endDragLocked", false, false);
             return false; // skip reportDropWindowLockInner(): no ACTION_DROP
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "same-window guard failed: " + throwable);
+            log(PortalLog.WARN, TAG, "same-window guard failed: " + throwable);
             return chain.proceed();
         }
+    }
+
+    private static void grantNativeDockDropUris(Object dragState, ClipData clip, Object wms,
+            Object sourceWin, Object targetWin) throws Exception {
+        String targetPkg = packageOf(targetWin);
+        if (DROP_SHARE_DENY_PACKAGES.contains(targetPkg)) return;
+        Object notified = getField(dragState, "mNotifiedWindows");
+        Object flags = getField(dragState, "mFlags");
+        if (!PortalDropGrantPolicy.canGrant(true,
+                flags instanceof Number && (((Number) flags).intValue()
+                        & android.view.View.DRAG_FLAG_GLOBAL_URI_READ) != 0,
+                packageOf(sourceWin), targetPkg, getField(targetWin, "mActivityRecord") != null,
+                notified instanceof List && ((List<?>) notified).contains(targetWin))) return;
+        Context context = resolveWmContext(wms);
+        if (context == null) return;
+
+        Object owner = getField(targetWin, "mOwnerUid");
+        if (!(owner instanceof Number)) return;
+        int targetUid = ((Number) owner).intValue();
+        if (targetUid < 0) return;
+        int targetUserId = PortalUserRouting.userId(targetUid);
+        long identity = android.os.Binder.clearCallingIdentity();
+        int granted = 0;
+        try {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && PortalUserRouting.isOwnerSystemUiAuthority(uri.getAuthority())) {
+                    uri = uri.buildUpon().encodedAuthority("com.android.systemui.fileprovider").build();
+                }
+                if (uri == null || !PortalDropGrantPolicy.isOwnFile(
+                        uri.getScheme(), uri.getAuthority(), uri.getPathSegments())) continue;
+                grantPortalUriToUser(targetPkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, targetUserId);
+                granted++;
+            }
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity);
+        }
+        if (granted > 0) log(PortalLog.INFO, TAG, "nativeDockDrop granted " + granted
+                + " uri(s) to " + targetPkg + " uid=" + targetUid);
     }
 
     /**
@@ -1395,7 +1510,7 @@ public final class PortalSystemModule {
                 return null; // Handled by custom ColorOS animation, skip native return/close
             }
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "onEndDragLocked hook failed: " + throwable);
+            log(PortalLog.WARN, TAG, "onEndDragLocked hook failed: " + throwable);
         }
         return chain.proceed();
     }
@@ -1542,7 +1657,7 @@ public final class PortalSystemModule {
                         t.close();
                     }
                 } catch (Throwable t) {
-                    log(Log.WARN, TAG, "ColorOS end animation update error: " + t);
+                    log(PortalLog.WARN, TAG, "ColorOS end animation update error: " + t);
                 }
             });
 
@@ -1565,9 +1680,9 @@ public final class PortalSystemModule {
                     try {
                         setField(dragState, "mAnimationCompleted", true);
                         invoke(controller, "sendHandlerMessage", 2, null);
-                        log(Log.INFO, TAG, "ColorOS end animation ended (success=" + success + "), closed drag state");
+                        log(PortalLog.INFO, TAG, "ColorOS end animation ended (success=" + success + "), closed drag state");
                     } catch (Throwable t) {
-                        log(Log.WARN, TAG, "ColorOS end animation finish failed: " + t);
+                        log(PortalLog.WARN, TAG, "ColorOS end animation finish failed: " + t);
                     }
                 }
             };
@@ -1575,11 +1690,11 @@ public final class PortalSystemModule {
             animator.addListener(listener);
             setField(dragState, "mAnimator", animator);
             animHandler.post(animator::start);
-            log(Log.INFO, TAG, "started ColorOS end animation (success=" + success
+            log(PortalLog.INFO, TAG, "started ColorOS end animation (success=" + success
                     + (success ? ", shrink to 0.8" : ", expand to 1.45, no fly-back") + ")");
             return true;
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "playColorosEndAnimation failed: " + throwable);
+            log(PortalLog.WARN, TAG, "playColorosEndAnimation failed: " + throwable);
             return false;
         }
     }
@@ -1630,7 +1745,7 @@ public final class PortalSystemModule {
             float y = ((Number) args.get(2)).floatValue();
             double distance = Math.hypot(x - cx, y - cy);
             if (distance < radius) {
-                log(Log.INFO, TAG, "drop inside drag circle: dist=" + Math.round(distance)
+                log(PortalLog.INFO, TAG, "drop inside drag circle: dist=" + Math.round(distance)
                         + "px r=" + Math.round(radius) + "px");
                 return true;
             }
@@ -1684,7 +1799,7 @@ public final class PortalSystemModule {
         try {
             handedOff = tryDropToShareFallback(chain);
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "dropToShare fallback failed: " + throwable);
+            log(PortalLog.WARN, TAG, "dropToShare fallback failed: " + throwable);
         }
         if (handedOff) {
             Object[] newArgs = chain.getArgs().toArray();
@@ -1770,7 +1885,7 @@ public final class PortalSystemModule {
 
         Context context = resolveWmContext(wms);
         if (context == null) {
-            log(Log.WARN, TAG, "dropToShare skip: no system context");
+            log(PortalLog.WARN, TAG, "dropToShare skip: no system context");
             return false;
         }
 
@@ -1785,7 +1900,7 @@ public final class PortalSystemModule {
         // cache, never the gallery) can read the bytes across UIDs.
         grantShareUris(context, send, targetPkg);
         if (context.getPackageManager().resolveActivity(send, 0) == null) {
-            log(Log.INFO, TAG, "dropToShare skip: no ACTION_SEND entry in " + targetPkg
+            log(PortalLog.INFO, TAG, "dropToShare skip: no ACTION_SEND entry in " + targetPkg
                     + " type=" + send.getType());
             return false;
         }
@@ -1855,7 +1970,7 @@ public final class PortalSystemModule {
         sHandler.postDelayed(() -> {
             try {
                 startActivityWithUser(context, finalSend, finalOptions, finalUser);
-                log(Log.INFO, TAG, "dropToShare: " + finalSource + " -> " + targetPkg
+                log(PortalLog.INFO, TAG, "dropToShare: " + finalSource + " -> " + targetPkg
                         + " action=" + finalSend.getAction() + " type=" + finalSend.getType()
                         + " items=" + finalItemCount + " ownerUid=" + finalOwnerUid
                         + " task=" + finalTaskId);
@@ -1863,7 +1978,7 @@ public final class PortalSystemModule {
                 Throwable cause = throwable instanceof java.lang.reflect.InvocationTargetException
                         ? ((java.lang.reflect.InvocationTargetException) throwable).getTargetException()
                         : throwable;
-                log(Log.WARN, TAG, "dropToShare start failed for " + targetPkg + ": " + cause);
+                log(PortalLog.WARN, TAG, "dropToShare start failed for " + targetPkg + ": " + cause);
             }
         }, 250L);
         return true;
@@ -1925,7 +2040,7 @@ public final class PortalSystemModule {
                     if (firstMime == null) {
                         firstMime = mime;
                     } else if (!firstMime.equals(mime)) {
-                        log(Log.INFO, TAG, "dropToShare skip: mixed mime " + firstMime + " vs " + mime);
+                        log(PortalLog.INFO, TAG, "dropToShare skip: mixed mime " + firstMime + " vs " + mime);
                         return null; // OPPO aborts mixed file drags
                     }
                     uris.add(uri);
@@ -2073,10 +2188,10 @@ public final class PortalSystemModule {
                 }
             }
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "dropToShare grantUriPermission failed: " + throwable);
+            log(PortalLog.WARN, TAG, "dropToShare grantUriPermission failed: " + throwable);
         }
         if (granted > 0) {
-            log(Log.INFO, TAG, "dropToShare granted " + granted + " uri(s) to " + targetPkg);
+            log(PortalLog.INFO, TAG, "dropToShare granted " + granted + " uri(s) to " + targetPkg);
         }
     }
 
@@ -2122,6 +2237,9 @@ public final class PortalSystemModule {
             return;
         }
         final Context context = sSystemContext;
+        final String triggerPosition = sTriggerPosition;
+        final boolean dualEdge = "both".equals(triggerPosition);
+        final String activeEdge = dualEdge ? sActiveTriggerPosition : null;
         sNotifyExecutor.execute(() -> {
             try {
                 // Send drag state to SystemUI Overlay only (no need to wake HyperPortal app)
@@ -2137,7 +2255,10 @@ public final class PortalSystemModule {
                         b.putExtra("state", state);
                         b.putExtra("x", x);
                         b.putExtra("y", y);
-                        b.putExtra("position", sTriggerPosition);
+                        b.putExtra("position", triggerPosition);
+                        if (dualEdge) {
+                            b.putExtra("active_edge", activeEdge == null ? "" : activeEdge);
+                        }
                         b.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
                         if (Build.VERSION.SDK_INT >= 29) {
                             b.addFlags(0x01000000); // Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND
@@ -2155,15 +2276,24 @@ public final class PortalSystemModule {
                 shadowBroadcast.putExtra("state", state);
                 shadowBroadcast.putExtra("x", x);
                 shadowBroadcast.putExtra("y", y);
-                shadowBroadcast.putExtra("position", sTriggerPosition);
+                shadowBroadcast.putExtra("position", dualEdge && activeEdge != null ? activeEdge : triggerPosition);
+                if (dualEdge) {
+                    shadowBroadcast.putExtra("active_edge", activeEdge == null ? "" : activeEdge);
+                }
                 shadowBroadcast.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
                 if (Build.VERSION.SDK_INT >= 29) {
                     shadowBroadcast.addFlags(0x01000000);
                 }
-                context.sendBroadcast(shadowBroadcast);
+                // Only the privileged system process crosses users. The source
+                // Bridge may live in an app-clone user rather than SystemUI's user.
+                Method broadcast = Context.class.getMethod("sendBroadcastAsUser",
+                        Intent.class, android.os.UserHandle.class);
+                android.os.UserHandle all = (android.os.UserHandle)
+                        android.os.UserHandle.class.getField("ALL").get(null);
+                broadcast.invoke(context, shadowBroadcast, all);
             } catch (Throwable throwable) {
                 if (true) {
-                    log(Log.WARN, TAG, "notifyPortalState failed: " + throwable);
+                    log(PortalLog.WARN, TAG, "notifyPortalState failed: " + throwable);
                 }
             }
         });
@@ -2197,12 +2327,490 @@ public final class PortalSystemModule {
         } catch (Throwable throwable) {
             verdict = "landed=false (" + throwable + ")";
         }
-        log(Log.INFO, TAG, "grant self-test " + verdict + " target=" + pkg + " uri=" + uri);
-        Log.println(Log.INFO, "HyperPortalHotReload",
+        log(PortalLog.INFO, TAG, "grant self-test " + verdict + " target=" + pkg + " uri=" + uri);
+        PortalLog.println(PortalLog.INFO, "HyperPortalHotReload",
                 "grant self-test " + verdict + " target=" + pkg);
         try {
             context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** Uses the same checked URI-grant path as AMS, with an explicit target user. */
+    private static void grantPortalUriToUser(String pkg, Uri uri, int flags, int targetUserId)
+            throws Exception {
+        ClassLoader loader = sSystemClassLoader != null ? sSystemClassLoader : resolveSystemClassLoader();
+        Class<?> services = Class.forName("com.android.server.LocalServices", false, loader);
+        Class<?> grantsType = Class.forName("com.android.server.uri.UriGrantsManagerInternal", false, loader);
+        Object grants = services.getMethod("getService", Class.class).invoke(null, grantsType);
+        if (grants == null) throw new IllegalStateException("URI grants service unavailable");
+        Intent data = new Intent().setData(uri).setFlags(flags);
+        Method check = grantsType.getMethod("checkGrantUriPermissionFromIntent",
+                Intent.class, int.class, String.class, int.class);
+        Object needed = check.invoke(grants, data, android.os.Process.SYSTEM_UID, pkg, targetUserId);
+        if (needed == null) return; // Target already holds access.
+        for (Method method : grantsType.getMethods()) {
+            if (method.getName().equals("grantUriPermissionUncheckedFromIntent")
+                    && method.getParameterCount() == 2) {
+                method.invoke(grants, needed, null);
+                return;
+            }
+        }
+        throw new NoSuchMethodException("grantUriPermissionUncheckedFromIntent");
+    }
+
+    private static void grantCloneStaging(Context context, Intent intent, int senderUid) {
+        try {
+            int systemUiUid = context.getPackageManager().getApplicationInfo("com.android.systemui", 0).uid;
+            // This action accepts only the SystemUI relay, never a claimed UID.
+            if (senderUid != systemUiUid) return;
+            int uid = intent.getIntExtra("source_uid", -1);
+            String pkg = intent.getStringExtra("package");
+            if (uid < 0 || pkg == null || PortalUserRouting.userId(uid) == 0) return;
+            String[] packages = context.getPackageManager().getPackagesForUid(uid);
+            if (packages == null || !Arrays.asList(packages).contains(pkg)) return;
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                grantPortalUriToUser(pkg,
+                        Uri.parse("content://0@com.android.systemui.fileprovider/hyperportal_incoming/"),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+                        PortalUserRouting.userId(uid));
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
+            log(PortalLog.INFO, TAG, "Clone staging grant uid=" + uid + " package=" + pkg);
+        } catch (Throwable failure) {
+            log(PortalLog.WARN, TAG, "Clone staging grant failed", failure);
+        }
+    }
+
+    public static void disposeSystemServer() {
+        BroadcastReceiver receiver = sConfigReceiver;
+        Context ctx = sConfigReceiverContext;
+        sConfigReceiver = null;
+        sConfigReceiverContext = null;
+        sReceiverRegistered = false;
+        if (receiver != null && ctx != null) {
+            try {
+                ctx.unregisterReceiver(receiver);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean isHyperPortalCaller(Context ctx, int uid) {
+        if (uid == android.os.Process.SYSTEM_UID) {
+            return true;
+        }
+        if (uid < 0 || ctx == null) {
+            return false;
+        }
+        try {
+            String[] pkgs = ctx.getPackageManager().getPackagesForUid(uid);
+            if (pkgs != null) {
+                for (String pkg : pkgs) {
+                    if ("com.github.leaf.hyperportal".equals(pkg)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static Object resolveWindowManagerService() {
+        Object cached = sWms;
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Object binder = sm.getMethod("getService", String.class).invoke(null, "window");
+            if (binder != null) {
+                // WindowManagerService is itself the Binder returned by ServiceManager.getService("window").
+                if (binder.getClass().getName().endsWith("WindowManagerService")) {
+                    sWms = binder;
+                    return binder;
+                }
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "resolveWindowManagerService failed", t);
+        }
+        return null;
+    }
+
+    private static String resolveForegroundPackage(Context ctx) {
+        try {
+            android.app.ActivityManager am = ctx.getSystemService(android.app.ActivityManager.class);
+            if (am != null) {
+                @SuppressWarnings("deprecation")
+                List<android.app.ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+                if (tasks != null && !tasks.isEmpty() && tasks.get(0).topActivity != null) {
+                    String pkg = tasks.get(0).topActivity.getPackageName();
+                    if (pkg != null && !pkg.isEmpty() && !"com.github.leaf.hyperportal".equals(pkg)) {
+                        return pkg;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void dispatchViewSnapshotRequest(Context ctx, String token, String fgPkg, int senderUid) {
+        if (fgPkg == null || fgPkg.isEmpty()) {
+            return;
+        }
+        try {
+            Intent req = new Intent(ACTION_COLLECT_VIEW_SNAPSHOT)
+                    .setPackage(fgPkg)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                    .putExtra("session_token", token)
+                    .putExtra("target_package", fgPkg);
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                int userId = senderUid >= 0 ? PortalUserRouting.userId(senderUid) : 0;
+                android.os.UserHandle handle = android.os.UserHandle.getUserHandleForUid(userId * 100000);
+                try {
+                    Method m = Context.class.getMethod(
+                            "sendBroadcastAsUser", Intent.class, android.os.UserHandle.class);
+                    m.invoke(ctx, req, handle);
+                } catch (Throwable ignored) {
+                    ctx.sendBroadcast(req);
+                }
+                log(PortalLog.INFO, TAG, "dispatched view snapshot request pkg=" + fgPkg + " token=" + token);
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "dispatchViewSnapshotRequest failed: " + t);
+        }
+    }
+
+    private static void installNavGestureHook(ClassLoader classLoader) {
+        if (sNavGestureHookInstalled) return;
+        try {
+            Class<?> ams = Class.forName(
+                    "com.android.server.am.ActivityManagerService", false, classLoader);
+            int hooked = 0;
+            for (Method method : ams.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"startService".equals(name) && !"startServiceInPackage".equals(name)) {
+                    continue;
+                }
+                if (method.getReturnType() != ComponentName.class) {
+                    continue;
+                }
+                Class<?>[] params = method.getParameterTypes();
+                int intentIdx = -1;
+                for (int i = 0; i < params.length; i++) {
+                    if (params[i] == Intent.class) {
+                        intentIdx = i;
+                        break;
+                    }
+                }
+                if (intentIdx < 0) {
+                    continue;
+                }
+                final int finalIntentIdx = intentIdx;
+                final String methodName = name;
+                sXposed.hook(method)
+                        .setId("ams-nav-" + name + "-" + params.length)
+                        .intercept(chain -> onAmsStartService(chain, finalIntentIdx, methodName));
+                hooked++;
+            }
+            if (hooked > 0) {
+                sNavGestureHookInstalled = true;
+                log(PortalLog.INFO, TAG, "nav gesture hook installed on AMS (" + hooked + " method(s))");
+            } else {
+                log(PortalLog.WARN, TAG, "nav gesture hook found no matching AMS methods");
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "installNavGestureHook failed: " + t);
+        }
+    }
+
+    private static Object onAmsStartService(XposedInterface.Chain chain,
+                                            int intentIdx,
+                                            String methodName) throws Throwable {
+        if (!sScreenRecNavLongPress && !sScreenRecNavDoubleClick) {
+            return chain.proceed();
+        }
+        Object rawIntent = chain.getArg(intentIdx);
+        if (!(rawIntent instanceof Intent)) {
+            return chain.proceed();
+        }
+        Intent intent = (Intent) rawIntent;
+        ComponentName cmp = intent.getComponent();
+        if (cmp == null
+                || !XIAOAI_PACKAGE.equals(cmp.getPackageName())
+                || !XIAOAI_VOICE_SERVICE.equals(cmp.getClassName())) {
+            return chain.proceed();
+        }
+
+        String triggerType = intent.getStringExtra("triggerType");
+        String startFrom = intent.getStringExtra("voice_assist_start_from_key");
+        boolean isLongPress = "NavLongPress".equals(triggerType)
+                || (startFrom != null && startFrom.contains("long_press_full"));
+        boolean isDoubleClick = "NavDoubleClick".equals(triggerType)
+                || (startFrom != null && startFrom.contains("double_click_full"));
+        if (!isLongPress && !isDoubleClick) {
+            return chain.proceed();
+        }
+        if (isLongPress && !sScreenRecNavLongPress) {
+            return chain.proceed();
+        }
+        if (isDoubleClick && !sScreenRecNavDoubleClick) {
+            return chain.proceed();
+        }
+
+        Object rawCtx = getField(chain.getThisObject(), "mContext");
+        Context ctx = (rawCtx instanceof Context) ? (Context) rawCtx : sSystemContext;
+        if (ctx == null) {
+            return chain.proceed();
+        }
+
+        int callingUid = android.os.Binder.getCallingUid();
+        boolean fromHome = false;
+        try {
+            String[] pkgs = ctx.getPackageManager().getPackagesForUid(callingUid);
+            if (pkgs != null) {
+                for (String pkg : pkgs) {
+                    if (MIUI_HOME_PACKAGE.equals(pkg)) {
+                        fromHome = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!fromHome && "startServiceInPackage".equals(methodName)) {
+            Object[] args = chain.getArgs().toArray();
+            for (Object arg : args) {
+                if (MIUI_HOME_PACKAGE.equals(arg)) {
+                    fromHome = true;
+                    break;
+                }
+            }
+        }
+        if (!fromHome) {
+            return chain.proceed();
+        }
+
+        String fnKey = intent.getStringExtra("voice_assist_function_key");
+        if (fnKey != null && (fnKey.endsWith("_up") || fnKey.endsWith("_cancel"))) {
+            return new ComponentName("com.github.leaf.hyperportal", SCREENREC_ACTIVITY_CLASS);
+        }
+
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastNavScreenRecTriggerMs >= 450L) {
+            sLastNavScreenRecTriggerMs = now;
+            final int userId = PortalUserRouting.userId(callingUid);
+            log(PortalLog.INFO, TAG, "intercepted nav gesture triggerType=" + triggerType
+                    + " startFrom=" + startFrom + " fnKey=" + fnKey + " user=" + userId);
+            sScreenRecExecutor.execute(() -> triggerScreenRecFromNavGesture(ctx, userId));
+        }
+        return new ComponentName("com.github.leaf.hyperportal", SCREENREC_ACTIVITY_CLASS);
+    }
+
+    private static void triggerScreenRecFromNavGesture(Context ctx, int userId) {
+        String token = java.util.UUID.randomUUID().toString();
+        Uri providerUri = Uri.parse("content://com.github.leaf.hyperportal.files");
+        long identity = android.os.Binder.clearCallingIdentity();
+        try {
+            ctx.getContentResolver().call(providerUri, PROVIDER_METHOD_PREPARE_CAPTURE, token, null);
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "prepareScreenCapture failed: " + t);
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity);
+        }
+        handleScreenRecCapture(ctx, token, userId * 100000);
+    }
+
+    private static void handleScreenRecCapture(Context ctx, String token, int senderUid) {
+        Uri providerUri = Uri.parse("content://com.github.leaf.hyperportal.files");
+        android.hardware.HardwareBuffer hwBuf = null;
+        try {
+            // Fire Flyme-style lightweight View-tree snapshot in parallel with screen capture.
+            String fgPkg = resolveForegroundPackage(ctx);
+            dispatchViewSnapshotRequest(ctx, token, fgPkg, senderUid);
+
+            Object wms = resolveWindowManagerService();
+            if (wms == null) {
+                deliverScreenRecError(ctx, providerUri, token, "error", "系统窗口服务暂不可用");
+                return;
+            }
+            ClassLoader cl = wms.getClass().getClassLoader();
+            Class<?> captureArgsCls = Class.forName(
+                    "android.window.ScreenCaptureInternal$CaptureArgs", false, cl);
+            Class<?> builderCls = Class.forName(
+                    "android.window.ScreenCaptureInternal$CaptureArgs$Builder", false, cl);
+            Class<?> scCls = Class.forName("android.window.ScreenCaptureInternal", false, cl);
+            Class<?> listenerCls = Class.forName(
+                    "android.window.ScreenCaptureInternal$ScreenCaptureListener", false, cl);
+
+            Object builder = builderCls.getConstructor().newInstance();
+            tryExcludeStatusBarLayer(wms, builderCls, builder);
+            Object captureArgs = builderCls.getMethod("build").invoke(builder);
+            Object syncListener = scCls.getMethod("createSyncCaptureListener").invoke(null);
+
+            Method captureDisplay = wms.getClass().getMethod(
+                    "captureDisplay", int.class, captureArgsCls, listenerCls);
+            captureDisplay.invoke(wms, android.view.Display.DEFAULT_DISPLAY, captureArgs, syncListener);
+
+            Object shotBuf = syncListener.getClass().getMethod("getBuffer").invoke(syncListener);
+            if (shotBuf == null) {
+                deliverScreenRecError(ctx, providerUri, token, "error", "未能截取当前屏幕");
+                return;
+            }
+            boolean secure = false;
+            try {
+                Object secureObj = shotBuf.getClass().getMethod("containsSecureLayers").invoke(shotBuf);
+                secure = Boolean.TRUE.equals(secureObj);
+            } catch (Throwable ignored) {
+            }
+            Object rawHb = shotBuf.getClass().getMethod("getHardwareBuffer").invoke(shotBuf);
+            if (rawHb instanceof android.hardware.HardwareBuffer) {
+                hwBuf = (android.hardware.HardwareBuffer) rawHb;
+            }
+            if (secure) {
+                deliverScreenRecError(ctx, providerUri, token, "secure_blocked",
+                        "当前页面受安全保护，不支持全屏识别");
+                return;
+            }
+
+            Bundle payload = new Bundle();
+            payload.putString("capture_status", "ok");
+            if (hwBuf != null) {
+                payload.putParcelable("hardware_buffer", hwBuf);
+            }
+            int csId = android.graphics.ColorSpace.Named.SRGB.ordinal();
+            try {
+                Object csObj = shotBuf.getClass().getMethod("getColorSpace").invoke(shotBuf);
+                if (csObj instanceof android.graphics.ColorSpace) {
+                    csId = ((android.graphics.ColorSpace) csObj).getId();
+                }
+            } catch (Throwable ignored) {
+            }
+            payload.putInt("color_space_id", csId);
+            byte[] wpBytes = getWallpaperJpegBytes();
+            if (wpBytes != null && wpBytes.length > 0) {
+                payload.putByteArray("blur_wallpaper_bytes", wpBytes);
+            }
+
+            Bundle reply = null;
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                reply = ctx.getContentResolver().call(
+                        providerUri, "deliverScreenCapture", token, payload);
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
+            boolean accepted = reply != null && reply.getBoolean("accepted", false);
+            if (!accepted && reply != null && reply.getBoolean("need_file_fallback", false)) {
+                accepted = deliverScreenRecFileFallback(ctx, providerUri, token, shotBuf);
+            }
+            if (accepted) {
+                launchScreenRecActivity(ctx, token, senderUid);
+            } else {
+                log(PortalLog.WARN, TAG, "deliverScreenCapture not accepted for token=" + token);
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "handleScreenRecCapture failed", t);
+            deliverScreenRecError(ctx, providerUri, token, "error", "全屏截图失败：" + t.getMessage());
+        } finally {
+            if (hwBuf != null) {
+                try {
+                    hwBuf.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean deliverScreenRecFileFallback(Context ctx, Uri providerUri,
+                                                        String token, Object shotBuf) {
+        Bitmap bmp = null;
+        try {
+            Object bmpObj = shotBuf.getClass().getMethod("asBitmap").invoke(shotBuf);
+            if (!(bmpObj instanceof Bitmap)) {
+                deliverScreenRecError(ctx, providerUri, token, "error", "截图格式转换失败");
+                return false;
+            }
+            bmp = (Bitmap) bmpObj;
+            Uri fileUri = Uri.parse("content://com.github.leaf.hyperportal.files/screenrec_capture/" + token);
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                try (java.io.OutputStream out = ctx.getContentResolver().openOutputStream(fileUri, "w")) {
+                    if (out == null || !bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        deliverScreenRecError(ctx, providerUri, token, "error", "写入临时截图失败");
+                        return false;
+                    }
+                    out.flush();
+                }
+                Bundle fallbackPayload = new Bundle();
+                fallbackPayload.putString("capture_status", "ok");
+                fallbackPayload.putString("file_fallback_path", token);
+                Bundle reply = ctx.getContentResolver().call(
+                        providerUri, "deliverScreenCapture", token, fallbackPayload);
+                return reply != null && reply.getBoolean("accepted", false);
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "deliverScreenRecFileFallback failed", t);
+            deliverScreenRecError(ctx, providerUri, token, "error", "临时截图回传失败");
+            return false;
+        } finally {
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static void deliverScreenRecError(Context ctx, Uri providerUri,
+                                              String token, String status, String message) {
+        try {
+            Bundle err = new Bundle();
+            err.putString("capture_status", status);
+            err.putString("capture_error_msg", message);
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                ctx.getContentResolver().call(providerUri, "deliverScreenCapture", token, err);
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "deliverScreenRecError failed: " + t);
+        }
+    }
+
+    private static void launchScreenRecActivity(Context ctx, String token, int senderUid) {
+        Intent launch = new Intent()
+                .setComponent(new ComponentName("com.github.leaf.hyperportal", SCREENREC_ACTIVITY_CLASS))
+                .putExtra("session_token", token)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_NO_ANIMATION
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+        long identity = android.os.Binder.clearCallingIdentity();
+        try {
+            int userId = senderUid >= 0 ? PortalUserRouting.userId(senderUid) : 0;
+            android.os.UserHandle handle = android.os.UserHandle.getUserHandleForUid(
+                    userId * 100000);
+            try {
+                Method m = Context.class.getMethod(
+                        "startActivityAsUser", Intent.class, android.os.UserHandle.class);
+                m.invoke(ctx, launch, handle);
+            } catch (Throwable ignored) {
+                ctx.startActivity(launch);
+            }
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "launchScreenRecActivity failed", t);
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity);
         }
     }
 
@@ -2211,34 +2819,87 @@ public final class PortalSystemModule {
         try {
             IntentFilter filter = new IntentFilter("com.github.leaf.hyperportal.ACTION_CONFIG_CHANGED");
             filter.addAction(ACTION_GRANT_SELFTEST);
+            filter.addAction("com.github.leaf.hyperportal.GRANT_CLONE_STAGING");
+            filter.addAction(ACTION_CAPTURE_SCREEN_FOR_RECOGNITION);
+            filter.addAction(ACTION_LAUNCH_XIAOAI_SCREEN_TRANSLATE);
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
+                    if (intent != null && ACTION_CAPTURE_SCREEN_FOR_RECOGNITION.equals(intent.getAction())) {
+                        final int senderUid = getSentFromUid();
+                        if (!isHyperPortalCaller(context, senderUid)) {
+                            log(PortalLog.WARN, TAG, "reject screenrec capture from uid=" + senderUid);
+                            return;
+                        }
+                        final String token = intent.getStringExtra("session_token");
+                        if (token == null || token.isEmpty()) {
+                            return;
+                        }
+                        log(PortalLog.INFO, TAG, "screenrec capture request uid=" + senderUid + " token=" + token);
+                        sScreenRecExecutor.execute(() -> handleScreenRecCapture(context, token, senderUid));
+                        return;
+                    }
+                    if (intent != null && ACTION_LAUNCH_XIAOAI_SCREEN_TRANSLATE.equals(intent.getAction())) {
+                        final int senderUid = getSentFromUid();
+                        if (!isHyperPortalCaller(context, senderUid)) {
+                            log(PortalLog.WARN, TAG, "reject xiaoai screen translate from uid=" + senderUid);
+                            return;
+                        }
+                        boolean dispatched = dispatchXiaoAiScreenTranslate(context, senderUid);
+                        if (dispatched && isOrderedBroadcast()) {
+                            setResultCode(android.app.Activity.RESULT_OK);
+                        }
+                        return;
+                    }
+                    if (intent != null && "com.github.leaf.hyperportal.GRANT_CLONE_STAGING".equals(intent.getAction())) {
+                        final int senderUid = getSentFromUid();
+                        sNotifyExecutor.execute(() -> grantCloneStaging(context, intent, senderUid));
+                        return;
+                    }
                     if (intent != null && ACTION_GRANT_SELFTEST.equals(intent.getAction())) {
                         runGrantSelfTest(context, intent.getStringExtra("target"),
                                 intent.getStringExtra("file"));
                         return;
                     }
                     if (intent != null) {
+                        if (intent.hasExtra(PortalLog.KEY_LOG_LEVEL)) {
+                            synchronized (sLogLevelLock) {
+                                sLogLevelConfigReceived = true;
+                                PortalLog.setLevel(intent.getIntExtra(
+                                        PortalLog.KEY_LOG_LEVEL, PortalLog.DEFAULT_LEVEL));
+                            }
+                        }
                         String pos = intent.getStringExtra("trigger_position");
                         if (pos != null) {
+                            if (!pos.equals(sTriggerPosition)) {
+                                sActiveTriggerPosition = null;
+                                sDualEdgeTrigger.reset();
+                            }
                             sTriggerPosition = pos;
-                            log(Log.INFO, TAG, "trigger position updated: " + sTriggerPosition);
+                            log(PortalLog.INFO, TAG, "trigger position updated: " + sTriggerPosition);
                         }
                         int pct = intent.getIntExtra("trigger_threshold", -1);
                         if (pct >= 50 && pct <= 95) {
                             sTriggerThreshold = pct / 100.0f;
-                            log(Log.INFO, TAG, "trigger threshold updated: " + sTriggerThreshold);
+                            log(PortalLog.INFO, TAG, "trigger threshold updated: " + sTriggerThreshold);
                         } else {
                             queryConfigAsync(context);
                         }
                         if (intent.hasExtra("same_window_guard")) {
                             sSameWindowGuard = intent.getBooleanExtra("same_window_guard", true);
-                            log(Log.INFO, TAG, "same-window guard updated: " + sSameWindowGuard);
+                            log(PortalLog.INFO, TAG, "same-window guard updated: " + sSameWindowGuard);
                         }
                         if (intent.hasExtra("coloros_consume_anim")) {
                             sColorosConsumeAnim = intent.getBooleanExtra("coloros_consume_anim", true);
-                            log(Log.INFO, TAG, "coloros consume anim updated: " + sColorosConsumeAnim);
+                            log(PortalLog.INFO, TAG, "coloros consume anim updated: " + sColorosConsumeAnim);
+                        }
+                        if (intent.hasExtra("screenrec_nav_long_press")) {
+                            sScreenRecNavLongPress = intent.getBooleanExtra("screenrec_nav_long_press", false);
+                            log(PortalLog.INFO, TAG, "screenrec nav long press updated: " + sScreenRecNavLongPress);
+                        }
+                        if (intent.hasExtra("screenrec_nav_double_click")) {
+                            sScreenRecNavDoubleClick = intent.getBooleanExtra("screenrec_nav_double_click", false);
+                            log(PortalLog.INFO, TAG, "screenrec nav double click updated: " + sScreenRecNavDoubleClick);
                         }
                     }
                 }
@@ -2248,9 +2909,44 @@ public final class PortalSystemModule {
             } else {
                 ctx.registerReceiver(receiver, filter);
             }
+            sConfigReceiver = receiver;
+            sConfigReceiverContext = ctx;
             sReceiverRegistered = true;
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "ensureConfigReceiver failed: " + t);
+            log(PortalLog.WARN, TAG, "ensureConfigReceiver failed: " + t);
+        }
+    }
+
+    private static boolean dispatchXiaoAiScreenTranslate(Context ctx, int senderUid) {
+        if (ctx == null) return false;
+        long identity = android.os.Binder.clearCallingIdentity();
+        try {
+            Intent target = new Intent(XIAOAI_ACTION_TRANSLATION);
+            target.setComponent(new ComponentName(XIAOAI_PACKAGE, XIAOAI_TRANSLATION_RECEIVER));
+            target.putExtra("type", "screen");
+            target.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES | Intent.FLAG_RECEIVER_FOREGROUND);
+            List<android.content.pm.ResolveInfo> receivers =
+                    ctx.getPackageManager().queryBroadcastReceivers(target, 0);
+            if (receivers == null || receivers.isEmpty()) {
+                log(PortalLog.WARN, TAG, "XiaoAi TranslationReceiver not resolved");
+                return false;
+            }
+            try {
+                android.os.UserHandle user = android.os.UserHandle.getUserHandleForUid(senderUid);
+                Method sendAsUser = Context.class.getMethod(
+                        "sendBroadcastAsUser", Intent.class, android.os.UserHandle.class);
+                sendAsUser.invoke(ctx, target, user);
+            } catch (Throwable reflectErr) {
+                log(PortalLog.WARN, TAG, "sendBroadcastAsUser failed, using sendBroadcast: " + reflectErr);
+                ctx.sendBroadcast(target);
+            }
+            log(PortalLog.INFO, TAG, "dispatched XiaoAi screen translation uid=" + senderUid);
+            return true;
+        } catch (Throwable t) {
+            log(PortalLog.WARN, TAG, "dispatchXiaoAiScreenTranslate failed: " + t);
+            return false;
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity);
         }
     }
 
@@ -2277,20 +2973,34 @@ public final class PortalSystemModule {
                     }
                 }
                 if (res != null && configReady) {
+                    synchronized (sLogLevelLock) {
+                        // A live broadcast wins over a provider cache that may still be saving it.
+                        if (!sLogLevelConfigReceived && res.containsKey(PortalLog.KEY_LOG_LEVEL)) {
+                            PortalLog.setLevel(res.getInt(PortalLog.KEY_LOG_LEVEL, PortalLog.DEFAULT_LEVEL));
+                        }
+                    }
                     String pos = res.getString("trigger_position");
                     if (pos != null) {
+                        if (!pos.equals(sTriggerPosition)) {
+                            sActiveTriggerPosition = null;
+                            sDualEdgeTrigger.reset();
+                        }
                         sTriggerPosition = pos;
-                        log(Log.INFO, TAG, "trigger position queried: " + sTriggerPosition);
+                        log(PortalLog.INFO, TAG, "trigger position queried: " + sTriggerPosition);
                     }
                     int pct = res.getInt("trigger_threshold", 76);
                     if (pct >= 50 && pct <= 95) {
                         sTriggerThreshold = pct / 100.0f;
-                        log(Log.INFO, TAG, "trigger threshold queried: " + sTriggerThreshold);
+                        log(PortalLog.INFO, TAG, "trigger threshold queried: " + sTriggerThreshold);
                     }
                     sSameWindowGuard = res.getBoolean("same_window_guard", sSameWindowGuard);
-                    log(Log.INFO, TAG, "same-window guard queried: " + sSameWindowGuard);
+                    log(PortalLog.INFO, TAG, "same-window guard queried: " + sSameWindowGuard);
                     sColorosConsumeAnim = res.getBoolean("coloros_consume_anim", sColorosConsumeAnim);
-                    log(Log.INFO, TAG, "coloros consume anim queried: " + sColorosConsumeAnim);
+                    log(PortalLog.INFO, TAG, "coloros consume anim queried: " + sColorosConsumeAnim);
+                    sScreenRecNavLongPress = res.getBoolean("screenrec_nav_long_press", sScreenRecNavLongPress);
+                    sScreenRecNavDoubleClick = res.getBoolean("screenrec_nav_double_click", sScreenRecNavDoubleClick);
+                    log(PortalLog.INFO, TAG, "screenrec nav gestures queried: long="
+                            + sScreenRecNavLongPress + " double=" + sScreenRecNavDoubleClick);
                     broadcastConfigSnapshot(ctx);
                 }
             } catch (Throwable ignored) {
@@ -2308,6 +3018,7 @@ public final class PortalSystemModule {
         try {
             Intent intent = new Intent(ACTION_CONFIG_SNAPSHOT);
             intent.putExtra("from_system_server", true);
+            intent.putExtra(PortalLog.KEY_LOG_LEVEL, PortalLog.getLevel());
             intent.putExtra("trigger_position", sTriggerPosition);
             intent.putExtra("trigger_threshold", Math.round(sTriggerThreshold * 100));
             intent.putExtra("same_window_guard", sSameWindowGuard);
@@ -2316,11 +3027,15 @@ public final class PortalSystemModule {
             if (Build.VERSION.SDK_INT >= 29) {
                 intent.addFlags(0x01000000); // FLAG_RECEIVER_INCLUDE_BACKGROUND
             }
-            ctx.sendBroadcast(intent);
-            log(Log.INFO, TAG, "config snapshot pushed pos=" + sTriggerPosition
+            Method broadcast = Context.class.getMethod("sendBroadcastAsUser",
+                    Intent.class, android.os.UserHandle.class);
+            android.os.UserHandle all = (android.os.UserHandle)
+                    android.os.UserHandle.class.getField("ALL").get(null);
+            broadcast.invoke(ctx, intent, all);
+            log(PortalLog.INFO, TAG, "config snapshot pushed pos=" + sTriggerPosition
                     + " threshold=" + Math.round(sTriggerThreshold * 100));
         } catch (Throwable throwable) {
-            log(Log.WARN, TAG, "config snapshot push failed: " + throwable);
+            log(PortalLog.WARN, TAG, "config snapshot push failed: " + throwable);
         }
     }
 
@@ -2474,7 +3189,7 @@ public final class PortalSystemModule {
             }
             transaction.apply();
             if (logNow) {
-                log(Log.INFO, TAG, "restored normal task 2D progress=0");
+                log(PortalLog.INFO, TAG, "restored normal task 2D progress=0");
             }
             return;
         }
@@ -2492,11 +3207,18 @@ public final class PortalSystemModule {
         // 2. 2D scale and position:
         // Subtle 5% scale down, floating like a card
         float scale = 1.0f - 0.05f * progress;
-        boolean isRight = "right".equals(sTriggerPosition);
+        boolean isRight = "right".equals(sTriggerPosition)
+                || ("both".equals(sTriggerPosition) && "right".equals(sActiveTriggerPosition));
+        boolean isLeft = "both".equals(sTriggerPosition) && "left".equals(sActiveTriggerPosition);
+        boolean isSide = isRight || isLeft;
         float x;
         float y;
-        if (isRight) {
-            x = -dp(14) * progress;
+        if (isSide) {
+            // Scale is anchored at the task surface origin. Center the shrunken
+            // task horizontally as well as vertically before applying the small
+            // edge-specific offset, so left and right triggers keep matching bounds.
+            x = (width - width * scale) / 2.0f
+                    + (isLeft ? dp(14) : -dp(14)) * progress;
             y = (height - height * scale) / 2.0f;
         } else {
             x = (width - width * scale) / 2.0f;
@@ -2517,10 +3239,10 @@ public final class PortalSystemModule {
         try {
             float[] rotDegrees;
             float[] centerOffsets;
-            if (isRight) {
-                float yawRad = (float) Math.toRadians(12.5f * progress);
+            if (isSide) {
+                float yawRad = (float) Math.toRadians((isLeft ? -12.5f : 12.5f) * progress);
                 rotDegrees = new float[]{0f, yawRad, 0f};
-                centerOffsets = new float[]{-width / 2.0f, 0f};
+                centerOffsets = new float[]{(isLeft ? width / 2.0f : -width / 2.0f), 0f};
             } else {
                 float pitchRad = (float) Math.toRadians(-12.5f * progress);
                 rotDegrees = new float[]{pitchRad, 0f, 0f};
@@ -2541,7 +3263,7 @@ public final class PortalSystemModule {
                 ? ((java.lang.reflect.InvocationTargetException) throwable).getTargetException()
                 : throwable;
             if (true) {
-                log(Log.WARN, TAG, "setSurfaceRotation failed: " + cause);
+                log(PortalLog.WARN, TAG, "setSurfaceRotation failed: " + cause);
             }
         }
 
@@ -2597,7 +3319,7 @@ public final class PortalSystemModule {
 
         transaction.apply();
         if (logNow) {
-            log(Log.INFO, TAG, "task progress=" + progress + " rotOk=" + rotationApplied
+            log(PortalLog.INFO, TAG, "task progress=" + progress + " rotOk=" + rotationApplied
                     + " cornerRadius=" + screenCornerRadius);
         }
     }
@@ -2697,6 +3419,70 @@ public final class PortalSystemModule {
         throw new NoSuchFieldException(name + " in " + target.getClass());
     }
 
+    private static void tryExcludeStatusBarLayer(Object wms, Class<?> builderCls, Object builder) {
+        try {
+            Object root = invoke(wms, "getDefaultDisplayContentLocked");
+            if (root == null) return;
+            java.util.ArrayList<SurfaceControl> excludes = new java.util.ArrayList<>();
+            java.util.ArrayDeque<Object> stack = new java.util.ArrayDeque<>();
+            stack.push(root);
+            int visited = 0;
+            while (!stack.isEmpty() && visited++ < 250) {
+                Object node = stack.pop();
+                if (node == null) continue;
+                String str = String.valueOf(node);
+                if (str.contains("StatusBar") && node.getClass().getName().endsWith("WindowState")) {
+                    try {
+                        Object sc = invoke(node, "getSurfaceControl");
+                        if (sc instanceof SurfaceControl && ((SurfaceControl) sc).isValid()) {
+                            excludes.add((SurfaceControl) sc);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    Object children = getField(node, "mChildren");
+                    if (children instanceof java.util.List) {
+                        java.util.List<?> list = (java.util.List<?>) children;
+                        for (int i = list.size() - 1; i >= 0; i--) {
+                            Object ch = list.get(i);
+                            if (ch != null) stack.push(ch);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!excludes.isEmpty()) {
+                SurfaceControl[] arr = excludes.toArray(new SurfaceControl[0]);
+                Method m = builderCls.getMethod("setExcludeLayers", SurfaceControl[].class);
+                m.invoke(builder, (Object) arr);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static byte[] getWallpaperJpegBytes() {
+        byte[] cached = sWallpaperJpegBytes;
+        if (cached != null && cached.length > 0) {
+            return cached;
+        }
+        preloadWallpaperBitmap();
+        Bitmap bmp = sWallpaperBitmap;
+        if (bmp == null || bmp.isRecycled()) {
+            return null;
+        }
+        try {
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(24 * 1024);
+            if (bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos)) {
+                byte[] out = baos.toByteArray();
+                sWallpaperJpegBytes = out;
+                return out;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static void preloadWallpaperBitmap() {
         if (sWallpaperBitmap != null && !sWallpaperBitmap.isRecycled()) {
             return;
@@ -2709,14 +3495,14 @@ public final class PortalSystemModule {
                 if (bmp != null) {
                     sWallpaperBitmap = bmp;
                     if (true) {
-                        log(Log.INFO, TAG, "preloaded blurwallpaper: " + bmp.getWidth() + "x" + bmp.getHeight());
+                        log(PortalLog.INFO, TAG, "preloaded blurwallpaper: " + bmp.getWidth() + "x" + bmp.getHeight());
                     }
                     return;
                 }
             }
         } catch (Throwable t) {
             if (true) {
-                log(Log.WARN, TAG, "preload blurwallpaper failed: " + t);
+                log(PortalLog.WARN, TAG, "preload blurwallpaper failed: " + t);
             }
         }
         try {
@@ -2726,7 +3512,7 @@ public final class PortalSystemModule {
                 opts.inSampleSize = 8;
                 sWallpaperBitmap = BitmapFactory.decodeFile(wp.getAbsolutePath(), opts);
                 if (true) {
-                    log(Log.INFO, TAG, "preloaded wallpaper fallback: "
+                    log(PortalLog.INFO, TAG, "preloaded wallpaper fallback: "
                             + (sWallpaperBitmap != null ? sWallpaperBitmap.getWidth() + "x" + sWallpaperBitmap.getHeight() : "null"));
                 }
             }
@@ -2766,7 +3552,7 @@ public final class PortalSystemModule {
             SurfaceControl bgSurface = createWallpaperSurface(width, height, parentSurface);
             if (bgSurface == null || !bgSurface.isValid()) {
                 if (true) {
-                    log(Log.WARN, TAG, "prepareWallpaperSurface: bgSurface is null or invalid");
+                    log(PortalLog.WARN, TAG, "prepareWallpaperSurface: bgSurface is null or invalid");
                 }
                 return;
             }
@@ -2774,7 +3560,7 @@ public final class PortalSystemModule {
             boolean rendered = renderBitmapToSurface(bgSurface, sWallpaperBitmap, width, height);
             if (!rendered) {
                 if (true) {
-                    log(Log.WARN, TAG, "prepareWallpaperSurface: failed to render bitmap");
+                    log(PortalLog.WARN, TAG, "prepareWallpaperSurface: failed to render bitmap");
                 }
                 return;
             }
@@ -2791,11 +3577,11 @@ public final class PortalSystemModule {
 
             sWallpaperSurface = bgSurface;
             if (true) {
-                log(Log.INFO, TAG, "prepared wallpaper SurfaceControl successfully parent=" + parentSurface);
+                log(PortalLog.INFO, TAG, "prepared wallpaper SurfaceControl successfully parent=" + parentSurface);
             }
         } catch (Throwable throwable) {
             if (true) {
-                log(Log.WARN, TAG, "prepareWallpaperSurface failed: " + throwable);
+                log(PortalLog.WARN, TAG, "prepareWallpaperSurface failed: " + throwable);
             }
         }
     }
@@ -2820,7 +3606,7 @@ public final class PortalSystemModule {
             return (SurfaceControl) invoke(builder, "build");
         } catch (Throwable t) {
             if (true) {
-                log(Log.WARN, TAG, "createWallpaperSurface failed: " + t);
+                log(PortalLog.WARN, TAG, "createWallpaperSurface failed: " + t);
             }
             return null;
         }
@@ -2844,7 +3630,7 @@ public final class PortalSystemModule {
             }
         } catch (Throwable t) {
             if (true) {
-                log(Log.WARN, TAG, "renderBitmapToSurface failed: " + t);
+                log(PortalLog.WARN, TAG, "renderBitmapToSurface failed: " + t);
             }
         } finally {
             if (surface != null) {

@@ -1,6 +1,6 @@
 package com.github.leaf.hyperportal.bigbang
 
-import android.util.Log
+import com.github.leaf.hyperportal.util.PortalLog as Log
 
 import android.content.Context
 import android.util.AttributeSet

@@ -2,7 +2,7 @@
 package com.github.leaf.hyperportal.target;
 
 import android.content.Context;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -189,7 +189,7 @@ public final class TargetRuleStore {
         try {
             json = new JSONObject(readAsset(context));
         } catch (Throwable throwable) {
-            Log.w(TAG, "target_rules.json unavailable, using built-in fallback", throwable);
+            PortalLog.w(TAG, "target_rules.json unavailable, using built-in fallback", throwable);
         }
         if (json == null) {
             return fallback();
@@ -253,7 +253,7 @@ public final class TargetRuleStore {
             }
             return new Rules(limit, pinned, rules, scores);
         } catch (Throwable throwable) {
-            Log.w(TAG, "target_rules.json parse failed, using fallback", throwable);
+            PortalLog.w(TAG, "target_rules.json parse failed, using fallback", throwable);
             return fallback();
         }
     }
@@ -338,7 +338,8 @@ public final class TargetRuleStore {
 
     public static List<String> defaultPinnedKeys() {
         return new ArrayList<>(Arrays.asList(
-                "builtin:copy", "builtin:save", "builtin:segment", "builtin:share", "builtin:search"));
+                "builtin:copy", "builtin:save", "builtin:segment", "builtin:share", "builtin:search",
+                "builtin:smart"));
     }
 
     private static Rules fallback() {

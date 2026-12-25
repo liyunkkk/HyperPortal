@@ -6,7 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
+import com.github.leaf.hyperportal.util.PortalLog as Log
 import com.github.leaf.hyperportal.data.LsposedStatus
 import com.github.leaf.hyperportal.data.isSystemServer
 import com.github.leaf.hyperportal.data.isSystemUi

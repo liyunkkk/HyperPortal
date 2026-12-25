@@ -41,6 +41,8 @@ import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.os.Trace;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.Layout;
 import android.text.Selection;
 import android.text.Spannable;
@@ -48,7 +50,7 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 import android.util.TypedValue;
 import android.view.ActionMode;
 import android.view.Display;
@@ -61,6 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.ViewParent;
 import android.view.ViewConfiguration;
@@ -115,11 +118,35 @@ public final class Bridge {
 
     private static final String TAG = "DragSharePoC";
     private static final String PORTAL_DRAG_MIME = "application/x-dragshare";
+    private static final String TRANSFER_DOCK_DRAG_MIME = "application/x-hyperportal-transferdock";
+    private static final int MAX_PLAIN_TEXT_DROP_CHARS = 32768;
+    private static final WeakHashMap<View, PortalDragListener> sPortalDragListeners = new WeakHashMap<>();
+    private static WeakReference<Activity> sLastTargetAttachedActivityRef;
+    private static Field sListenerInfoField;
+    private static Field sOnDragListenerField;
+    private static boolean sOnDragListenerFieldsResolved;
     private static final String SYSUI_PROVIDER_AUTHORITY = "com.android.systemui.fileprovider";
     private static final String SYSUI_INCOMING_PREFIX =
             "content://com.android.systemui.fileprovider/hyperportal_incoming/";
+    // SystemUI's staging provider is hosted by the owner user, including when
+    // this bridge is injected into an app-clone process. Keep the user on every
+    // staging/config/commit URI so WMS cannot reinterpret it as the clone user.
+    private static String systemUiIncomingPrefix() {
+        return android.os.Process.myUid() / 100000 == 0 ? SYSUI_INCOMING_PREFIX
+                : "content://0@com.android.systemui.fileprovider/hyperportal_incoming/";
+    }
+
+    private static void sendPortalBroadcast(Context context, Intent intent) {
+        // getSentFromUid is otherwise unavailable to an exported receiver.
+        android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
+        options.setShareIdentityEnabled(true);
+        context.sendBroadcast(intent, null, options.toBundle());
+    }
+
     private static final String ACTION_CONFIG_CHANGED =
             "com.github.leaf.hyperportal.ACTION_CONFIG_CHANGED";
+    private static final String ACTION_COLLECT_VIEW_SNAPSHOT =
+            "com.github.leaf.hyperportal.ACTION_COLLECT_VIEW_SNAPSHOT";
     /**
      * Pushed by the system_server module, which is the only component that can
      * always read the portal settings: the HyperPortal process is a normal
@@ -181,6 +208,10 @@ public final class Bridge {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
+            if (ACTION_COLLECT_VIEW_SNAPSHOT.equals(intent.getAction())) {
+                ScreenRecViewCollector.handleBroadcast(context, intent);
+                return;
+            }
             sConfigRevision.incrementAndGet();
             sLastConfigFailTime = 0;
             applyPushedConfig(intent);
@@ -194,6 +225,7 @@ public final class Bridge {
                     && config.containsKey("touch_slop")
                     && config.containsKey("immediate_drag_shadow")
                     && config.containsKey("long_press_haptic")
+                    && config.containsKey(PortalLog.KEY_LOG_LEVEL)
                     && config.containsKey("gesture_blacklist");
             sLastConfigCheckTime = complete ? SystemClock.uptimeMillis() : 0;
             ensureConfig(context);
@@ -209,6 +241,9 @@ public final class Bridge {
         if (intent == null) {
             return false;
         }
+        if (intent.hasExtra(PortalLog.KEY_LOG_LEVEL)) {
+            PortalLog.setLevel(intent.getIntExtra(PortalLog.KEY_LOG_LEVEL, PortalLog.DEFAULT_LEVEL));
+        }
         String pos = intent.getStringExtra("position");
         if (pos == null) {
             pos = intent.getStringExtra("trigger_position");
@@ -216,7 +251,7 @@ public final class Bridge {
         boolean hasPosition = "right".equals(pos) || "bottom".equals(pos) || "top".equals(pos);
         if (hasPosition) {
             if (!pos.equals(sTriggerPosition)) {
-                Log.i(TAG, "trigger position pushed: " + sTriggerPosition + " -> " + pos);
+                PortalLog.i(TAG, "trigger position pushed: " + sTriggerPosition + " -> " + pos);
             }
             sTriggerPosition = pos;
         }
@@ -261,6 +296,7 @@ public final class Bridge {
             try {
                 IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
                 filter.addAction(ACTION_CONFIG_SNAPSHOT);
+                filter.addAction(ACTION_COLLECT_VIEW_SNAPSHOT);
                 if (android.os.Build.VERSION.SDK_INT >= 33) {
                     context.registerReceiver(sConfigReceiver, filter, Context.RECEIVER_EXPORTED);
                 } else {
@@ -280,7 +316,7 @@ public final class Bridge {
             Bundle res = null;
             boolean authoritative = false;
             try (android.database.Cursor cursor = context.getContentResolver().query(
-                    Uri.parse(SYSUI_INCOMING_PREFIX + "__config__"),
+                    Uri.parse(systemUiIncomingPrefix() + "__config__"),
                     null, null, null, null)) {
                 if (cursor != null) {
                     Bundle sysUiConfig = cursor.getExtras();
@@ -289,7 +325,8 @@ public final class Bridge {
                     // "these are not the user's settings"; never apply them.
                     if (sysUiConfig != null && sysUiConfig.getBoolean("config_ready", false)
                             && sysUiConfig.containsKey("immediate_drag_shadow")
-                            && sysUiConfig.containsKey("long_press_haptic")) {
+                            && sysUiConfig.containsKey("long_press_haptic")
+                            && sysUiConfig.containsKey(PortalLog.KEY_LOG_LEVEL)) {
                         res = sysUiConfig;
                         authoritative = true;
                     }
@@ -333,7 +370,7 @@ public final class Bridge {
                 applyConfig(config);
                 sLastConfigCheckTime = SystemClock.uptimeMillis();
                 sLastConfigFailTime = 0;
-                Log.d(TAG, "config refreshed async: master=" + sMasterSwitch
+                PortalLog.d(TAG, "config refreshed async: master=" + sMasterSwitch
                         + " duration=" + sLongPressDurationMs + " radius=" + sTouchSlopDp
                         + " threshold=" + sTriggerThreshold + " took=" + elapsed + "ms");
             } finally {
@@ -344,6 +381,9 @@ public final class Bridge {
 
     /** Apply only keys present: system_server's snapshots carry edge settings only. */
     private static void applyConfig(Bundle config) {
+        if (config.containsKey(PortalLog.KEY_LOG_LEVEL)) {
+            PortalLog.setLevel(config.getInt(PortalLog.KEY_LOG_LEVEL, PortalLog.DEFAULT_LEVEL));
+        }
         if (config.containsKey("master_switch")) sMasterSwitch = config.getBoolean("master_switch", true);
         if (config.containsKey("landscape_trigger")) sLandscapeTrigger = config.getBoolean("landscape_trigger", false);
         if (config.containsKey("long_press_duration")) sLongPressDurationMs = config.getInt("long_press_duration", 800);
@@ -374,7 +414,7 @@ public final class Bridge {
             req.setPackage("com.android.systemui");
             req.putExtra("package", context.getPackageName());
             req.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
-            context.sendBroadcast(req);
+            sendPortalBroadcast(context, req);
         } catch (Throwable ignored) {
         }
     }
@@ -401,6 +441,12 @@ public final class Bridge {
     private static volatile PointF sLastTouchPoint;
     private static volatile View sLastTouchView;
     private static volatile Activity sLastActivity;
+    private static volatile WeakReference<Activity> sWarmUpActivityRef = new WeakReference<>(null);
+
+    static Activity getTrackedActivity() {
+        Activity a = sWarmUpActivityRef.get();
+        return a != null ? a : sLastActivity;
+    }
     private static volatile long sLastTouchAt;
 
     private static final int CUSTOM_LONG_PRESS_TIMEOUT_MS = 500; // Fallback after AES u/a (450ms)
@@ -456,7 +502,7 @@ public final class Bridge {
             // system_server sends this together with every drag-state change and
             // knows the real trigger edge even while HyperPortal is frozen.
             applyPushedConfig(intent);
-            Log.i(TAG, "shadow receiver state=" + state + " pos=" + sTriggerPosition);
+            PortalLog.i(TAG, "shadow receiver state=" + state + " pos=" + sTriggerPosition);
             if (state == 0) {
                 cancelShadowMorphAnimator();
                 return;
@@ -488,7 +534,7 @@ public final class Bridge {
     private static final Runnable sTiltTimeout = new Runnable() {
         @Override
         public void run() {
-            Log.w(TAG, "tilt timeout, restoring");
+            PortalLog.w(TAG, "tilt timeout, restoring");
             hideTiltEffect();
         }
     };
@@ -599,7 +645,7 @@ public final class Bridge {
 
     static {
         try {
-            Log.i(TAG, "Bridge loaded (scroll-gated) pid=" + android.os.Process.myPid()
+            PortalLog.i(TAG, "Bridge loaded (scroll-gated) pid=" + android.os.Process.myPid()
                     + " uid=" + android.os.Process.myUid()
                     + " (classes2.dex)");
         } catch (Throwable ignored) {
@@ -617,6 +663,12 @@ public final class Bridge {
             Context appContext = application != null ? application : context;
             rememberContext(appContext);
             ensureConfig(appContext);
+            if (context instanceof Activity) {
+                Activity act = (Activity) context;
+                sWarmUpActivityRef = new WeakReference<>(act);
+                sLastActivity = act;
+                scheduleTargetDragListener(act);
+            }
             final String pkg = sMyPackageName;
             if (pkg != null && sRuleEngineEnabled && !pkg.equals(sRuleTablePkg)) {
                 sConfigExecutor.execute(() -> ensureRuleTableForPackage(pkg));
@@ -638,9 +690,9 @@ public final class Bridge {
                 context.registerReceiver(sShadowReceiver, filter);
             }
             sShadowReceiverRegistered = true;
-            Log.i(TAG, "shadow state receiver registered");
+            PortalLog.i(TAG, "shadow state receiver registered");
         } catch (Throwable throwable) {
-            Log.w(TAG, "register shadow receiver failed", throwable);
+            PortalLog.w(TAG, "register shadow receiver failed", throwable);
         }
     }
 
@@ -671,6 +723,11 @@ public final class Bridge {
             }
             if (activity != null) {
                 sLastActivity = activity;
+                if (action == MotionEvent.ACTION_DOWN
+                        && (sLastTargetAttachedActivityRef == null
+                        || sLastTargetAttachedActivityRef.get() != activity)) {
+                    attachTargetDragListener(activity);
+                }
             }
             if (event != null) {
                 float rawX = event.getRawX();
@@ -780,7 +837,7 @@ public final class Bridge {
                         Object pendingContent = sPendingContent;
                         sPendingPayload = null;
                         sPendingContent = null;
-                        Log.i(TAG, "pending drag starts on move");
+                        PortalLog.i(TAG, "pending drag starts on move");
                         forwardToPortal(pending, pendingContent, true);
                     }
                 } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -794,7 +851,7 @@ public final class Bridge {
                             && (sGestureState.get() == STATE_DRAGGING || sActiveDragView != null)) {
                         // During active system drag, touch UP/CANCEL must NOT destroy drag context!
                         // System DragEvent.ACTION_DRAG_ENDED handles lifecycle cleanup.
-                        Log.d(TAG, "ignore touch up/cancel while dragging");
+                        PortalLog.d(TAG, "ignore touch up/cancel while dragging");
                         return;
                     }
                     cancelShadowMorphAnimator();
@@ -805,14 +862,14 @@ public final class Bridge {
                     sPendingGeneration = -1;
                     sGestureState.set(STATE_IDLE);
                     if (sPendingPayload != null) {
-                        Log.i(TAG, "pending drag cancelled on up/cancel");
+                        PortalLog.i(TAG, "pending drag cancelled on up/cancel");
                         sPendingPayload = null;
                         sPendingContent = null;
                     }
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "ping failed", throwable);
+            PortalLog.w(TAG, "ping failed", throwable);
         } finally {
             Trace.endSection();
         }
@@ -925,11 +982,11 @@ public final class Bridge {
             sAnchorSnapshot = new AnchorSnapshot(
                     sGestureGeneration, primary, decor, topRoot, globals.size(),
                     left, top, w, h, localX, localY, snapText, hadSel, drawableId, isWeb);
-            Log.d(TAG, "anchor captured view=" + primary.getClass().getSimpleName()
+            PortalLog.d(TAG, "anchor captured view=" + primary.getClass().getSimpleName()
                     + " local=(" + (int) localX + "," + (int) localY + ")"
                     + " win=" + globals.size() + " web=" + isWeb);
         } catch (Throwable throwable) {
-            Log.d(TAG, "capturePreLongPressAnchor failed: " + throwable);
+            PortalLog.d(TAG, "capturePreLongPressAnchor failed: " + throwable);
         } finally {
             Trace.endSection();
         }
@@ -975,7 +1032,7 @@ public final class Bridge {
         Bundle content = preExtract(touchTarget, 3, false);
         if (content == null || !isBundleMeaningful(content)) {
             View nonComposeTarget = findDeepTouchView(root, rawX, rawY, true /* skipCompose */);
-            Log.i(TAG, "extractLive pass-through: "
+            PortalLog.i(TAG, "extractLive pass-through: "
                     + (nonComposeTarget == null ? "null" : nonComposeTarget.getClass().getName()));
             if (nonComposeTarget != null && nonComposeTarget != touchTarget) {
                 touchTarget = nonComposeTarget;
@@ -989,7 +1046,7 @@ public final class Bridge {
         if ((content == null || !isBundleMeaningful(content)) && isWeChat(root)) {
             View wechatMsgView = findWeChatViewUnderTouch(root, rawX, rawY);
             if (wechatMsgView != null) {
-                Log.i(TAG, "extractLive hit WeChat message view: " + wechatMsgView.getClass().getName());
+                PortalLog.i(TAG, "extractLive hit WeChat message view: " + wechatMsgView.getClass().getName());
                 touchTarget = wechatMsgView;
                 outTarget[0] = touchTarget;
                 if (isVoiceRecordControl(touchTarget)) {
@@ -1068,7 +1125,7 @@ public final class Bridge {
             return extractLiveAtPoint(root, rawX, rawY, outTarget);
         }
 
-        Log.i(TAG, "anchor anomaly mode=" + mode
+        PortalLog.i(TAG, "anchor anomaly mode=" + mode
                 + " winChanged=" + windowChanged
                 + " hitReplaced=" + hitReplaced
                 + " viewDrifted=" + viewDrifted
@@ -1193,6 +1250,9 @@ public final class Bridge {
     }
 
     private static void onRecognitionSucceeded(View target, Bundle payload, Object content) {
+        // Native AES, anchor snapshots and rule extraction all converge here.
+        // A native Bitmap result must not bypass encoded-source discovery.
+        if (needsAnimatedProbe(target, payload)) attachAnimatedSource(target, payload);
         performRecognitionHaptic(target);
         sDragOriginX = getTouchRawX();
         sDragOriginY = getTouchRawY();
@@ -1250,18 +1310,18 @@ public final class Bridge {
             if (content == VOICE_SKIP_BUNDLE) {
                 sMainHandler.removeCallbacks(sCustomLongPressRunnable);
                 sGestureState.set(STATE_PROCESSED);
-                Log.i(TAG, "aesLongPress: skip voice record control");
+                PortalLog.i(TAG, "aesLongPress: skip voice record control");
                 return false;
             }
             if (content == null || !isBundleMeaningful(content)) {
                 sMainHandler.removeCallbacks(sCustomLongPressRunnable);
                 if (sWebAwaitingGeneration == sGestureGeneration) {
-                    Log.i(TAG, "aesLongPress: awaiting async webview extraction took="
+                    PortalLog.i(TAG, "aesLongPress: awaiting async webview extraction took="
                             + (SystemClock.uptimeMillis() - startedAt) + "ms");
                     sGestureState.set(STATE_IDLE);
                     return true;
                 }
-                Log.i(TAG, "aesLongPress: no real content found took="
+                PortalLog.i(TAG, "aesLongPress: no real content found took="
                         + (SystemClock.uptimeMillis() - startedAt) + "ms");
                 sGestureState.set(STATE_PROCESSED);
                 return false;
@@ -1276,7 +1336,7 @@ public final class Bridge {
             if (touchTarget.isAttachedToWindow()) {
                 sLastTouchView = touchTarget;
             }
-            Log.i(TAG, "aesLongPress hit type=" + content.getInt("catchType", 0)
+            PortalLog.i(TAG, "aesLongPress hit type=" + content.getInt("catchType", 0)
                     + " text=" + content.getString("viewContent")
                     + " bitmap=" + describeBitmap(content)
                     + " took=" + (SystemClock.uptimeMillis() - startedAt) + "ms");
@@ -1284,7 +1344,7 @@ public final class Bridge {
             onRecognitionSucceeded(touchTarget, content, null);
             return true;
         } catch (Throwable throwable) {
-            Log.w(TAG, "handleAesLongPress failed", throwable);
+            PortalLog.w(TAG, "handleAesLongPress failed", throwable);
             sGestureState.set(STATE_PROCESSED);
             return false;
         }
@@ -1316,14 +1376,14 @@ public final class Bridge {
                 sGestureState.set(STATE_PROCESSED);
                 return;
             }
-            Log.i(TAG, "customLongPress fallback triggered at " + sDownRawX + "," + sDownRawY
+            PortalLog.i(TAG, "customLongPress fallback triggered at " + sDownRawX + "," + sDownRawY
                     + " after " + (startedAt - sDownAt) + "ms");
 
             View[] outTarget = new View[1];
             Bundle content = extractWithAnchorAndDrift(root, sDownRawX, sDownRawY, outTarget);
             View touchTarget = outTarget[0] != null ? outTarget[0] : root;
             if (content == VOICE_SKIP_BUNDLE) {
-                Log.i(TAG, "customLongPress: skip voice record control");
+                PortalLog.i(TAG, "customLongPress: skip voice record control");
                 sGestureState.set(STATE_PROCESSED);
                 return;
             }
@@ -1331,18 +1391,18 @@ public final class Bridge {
             // USER EXPLICIT CONSTRAINT: "不要全量兜底截屏"
             if (content == null || !isBundleMeaningful(content)) {
                 if (sWebAwaitingGeneration == sGestureGeneration) {
-                    Log.i(TAG, "customLongPress: awaiting async webview extraction"
+                    PortalLog.i(TAG, "customLongPress: awaiting async webview extraction"
                             + " took=" + (SystemClock.uptimeMillis() - startedAt) + "ms");
                     sGestureState.set(STATE_IDLE);
                     return;
                 }
-                Log.i(TAG, "customLongPress: no real content found, aborting drag (no fallback screenshot)"
+                PortalLog.i(TAG, "customLongPress: no real content found, aborting drag (no fallback screenshot)"
                         + " took=" + (SystemClock.uptimeMillis() - startedAt) + "ms");
                 sGestureState.set(STATE_PROCESSED);
                 return;
             }
 
-            Log.i(TAG, "customLongPress: hit real content! type=" + content.getInt("catchType", 0)
+            PortalLog.i(TAG, "customLongPress: hit real content! type=" + content.getInt("catchType", 0)
                     + " text=" + content.getString("viewContent")
                     + " bitmap=" + describeBitmap(content)
                     + " took=" + (SystemClock.uptimeMillis() - startedAt) + "ms");
@@ -1360,7 +1420,7 @@ public final class Bridge {
             dismissTextSelectionUi(touchTarget);
             onRecognitionSucceeded(touchTarget, content, null);
         } catch (Throwable throwable) {
-            Log.w(TAG, "onCustomLongPressTriggered failed", throwable);
+            PortalLog.w(TAG, "onCustomLongPressTriggered failed", throwable);
             sGestureState.set(STATE_PROCESSED);
         }
     }
@@ -1377,20 +1437,20 @@ public final class Bridge {
             // deliverContent() cancels it once a real payload has been accepted.
             long elapsed = SystemClock.uptimeMillis() - sDownAt;
             if (sDownAt > 0 && elapsed < (sLongPressDurationMs - 100)) {
-                Log.w(TAG, "recordTouch arrived too early (" + elapsed + "ms < " + sLongPressDurationMs
+                PortalLog.w(TAG, "recordTouch arrived too early (" + elapsed + "ms < " + sLongPressDurationMs
                         + "ms), ignoring premature AES trigger");
                 return false;
             }
             if (sTriggeredGeneration == sGestureGeneration
                     || sDragStartedGeneration == sGestureGeneration
                     || sPendingPayload != null || sGestureState.get() != STATE_IDLE) {
-                Log.d(TAG, "recordTouch ignored (custom engine active or already triggered)");
+                PortalLog.d(TAG, "recordTouch ignored (custom engine active or already triggered)");
                 return false;
             }
             // Once the drag circle has been left, this gesture cannot start
             // another native extraction.
             if (sMovedSinceDown) {
-                Log.i(TAG, "recordTouch ignored: finger moved beyond slop before long press");
+                PortalLog.i(TAG, "recordTouch ignored: finger moved beyond slop before long press");
                 return false;
             }
             sLastTouchPoint = first;
@@ -1398,11 +1458,11 @@ public final class Bridge {
                 sLastTouchView = view;
             }
             sLastTouchAt = SystemClock.uptimeMillis();
-            Log.i(TAG, "longPress first=" + first + " second=" + second
+            PortalLog.i(TAG, "longPress first=" + first + " second=" + second
                     + " view=" + (sLastTouchView == null ? "null" : sLastTouchView.getClass().getName()));
             return true;
         } catch (Throwable throwable) {
-            Log.w(TAG, "recordTouch failed", throwable);
+            PortalLog.w(TAG, "recordTouch failed", throwable);
             return false;
         }
     }
@@ -1422,14 +1482,14 @@ public final class Bridge {
             int kind = viewKind(view);
             if (kind != VIEW_KIND_NORMAL) {
                 String name = view.getClass().getName();
-                Log.i(TAG, "special host "
+                PortalLog.i(TAG, "special host "
                         + (kind == VIEW_KIND_COMPOSE ? "compose"
                         : (kind == VIEW_KIND_WEBVIEW ? "webview" : "customCell"))
                         + " " + name);
                 return false;
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "shouldHandleAsViewGroup failed", throwable);
+            PortalLog.w(TAG, "shouldHandleAsViewGroup failed", throwable);
         }
         return view instanceof android.view.ViewGroup;
     }
@@ -1648,14 +1708,14 @@ public final class Bridge {
         try {
             View webView = findWebViewAt(root, rawX, rawY);
             if (webView != null) {
-                Log.i(TAG, "prefetch found " + webView.getClass().getName()
+                PortalLog.i(TAG, "prefetch found " + webView.getClass().getName()
                         + " at " + rawX + "," + rawY);
                 prefetchWebView(webView, rawX, rawY);
             } else {
-                Log.d(TAG, "prefetch no webview at " + rawX + "," + rawY);
+                PortalLog.d(TAG, "prefetch no webview at " + rawX + "," + rawY);
             }
         } catch (Throwable throwable) {
-            Log.d(TAG, "prefetchWebViewAt failed: " + throwable);
+            PortalLog.d(TAG, "prefetchWebViewAt failed: " + throwable);
         } finally {
             Trace.endSection();
         }
@@ -1812,7 +1872,7 @@ public final class Bridge {
                 }
             }
         } catch (Throwable throwable) {
-            Log.d(TAG, "prefetchWebView failed: " + throwable);
+            PortalLog.d(TAG, "prefetchWebView failed: " + throwable);
         }
     }
 
@@ -1921,7 +1981,7 @@ public final class Bridge {
                 cache.inFlight = false;
                 cache.ready = true;
                 cache.timestamp = SystemClock.uptimeMillis();
-                Log.i(TAG, "webview hit text len=" + cache.text.length()
+                PortalLog.i(TAG, "webview hit text len=" + cache.text.length()
                         + " inArticle=" + cache.isInArticle + " font=" + cache.fontSize);
                 onWebCacheReady(webView, cache);
                 return;
@@ -1935,13 +1995,13 @@ public final class Bridge {
                     cache.imagePendingDownload = true;
                     cache.inFlight = false;
                     cache.ready = true;
-                    Log.i(TAG, "webview pre-anchor imgSrc cached (download deferred): " + imgSrc);
+                    PortalLog.i(TAG, "webview pre-anchor imgSrc cached (download deferred): " + imgSrc);
                     return;
                 }
                 cache.imagePendingDownload = false;
                 cache.inFlight = true;
                 cache.ready = false;
-                Log.i(TAG, "webview hit imgSrc=" + imgSrc
+                PortalLog.i(TAG, "webview hit imgSrc=" + imgSrc
                         + " rect=" + cache.rectW + "x" + cache.rectH);
                 startFetchWebImage(webView, cache, imgSrc);
                 return;
@@ -1952,7 +2012,7 @@ public final class Bridge {
                 cache.inFlight = false;
                 cache.ready = true;
                 cache.timestamp = SystemClock.uptimeMillis();
-                Log.i(TAG, "webview fallback text len=" + cache.text.length());
+                PortalLog.i(TAG, "webview fallback text len=" + cache.text.length());
                 onWebCacheReady(webView, cache);
                 return;
             }
@@ -1962,7 +2022,7 @@ public final class Bridge {
         } catch (Throwable throwable) {
             cache.inFlight = false;
             cache.ready = true;
-            Log.d(TAG, "webview callback failed: " + throwable);
+            PortalLog.d(TAG, "webview callback failed: " + throwable);
         }
     }
 
@@ -2005,7 +2065,7 @@ public final class Bridge {
                     }
                 }
             } catch (Throwable throwable) {
-                Log.d(TAG, "downloadWebImageBytes failed: " + throwable);
+                PortalLog.d(TAG, "downloadWebImageBytes failed: " + throwable);
             }
 
             final Bitmap finalBitmap = decoded != null ? toSoftwareBitmap(decoded) : null;
@@ -2025,7 +2085,7 @@ public final class Bridge {
                 cache.inFlight = false;
                 cache.ready = true;
                 cache.timestamp = SystemClock.uptimeMillis();
-                Log.i(TAG, "webview img ready bitmap="
+                PortalLog.i(TAG, "webview img ready bitmap="
                         + (bmp == null ? "null" : (bmp.getWidth() + "x" + bmp.getHeight()))
                         + " animated=" + (finalAnimatedPath != null)
                         + " src=" + imgSrc);
@@ -2089,7 +2149,7 @@ public final class Bridge {
                 }
             }
         } catch (Throwable throwable) {
-            Log.d(TAG, "downloadWebImageBytes error for " + imgSrc + ": " + throwable);
+            PortalLog.d(TAG, "downloadWebImageBytes error for " + imgSrc + ": " + throwable);
         }
         return null;
     }
@@ -2183,11 +2243,11 @@ public final class Bridge {
                 sLastTouchView = webView;
             }
             dismissTextSelectionUi(webView);
-            Log.i(TAG, "async webview ready -> delivering catchType=" + bundle.getInt("catchType", 0)
+            PortalLog.i(TAG, "async webview ready -> delivering catchType=" + bundle.getInt("catchType", 0)
                     + " moved=" + sMovedSinceDown + " immediate=" + sImmediateDragShadow);
             onRecognitionSucceeded(webView, bundle, null);
         } catch (Throwable throwable) {
-            Log.w(TAG, "onWebCacheReady failed", throwable);
+            PortalLog.w(TAG, "onWebCacheReady failed", throwable);
         }
     }
 
@@ -2241,14 +2301,14 @@ public final class Bridge {
             cache.ready = false;
             sWebAwaitingGeneration = sGestureGeneration;
             sWebAwaitingViewRef = new WeakReference<>(target);
-            Log.i(TAG, "webViewBundle: starting deferred image download src=" + cache.src);
+            PortalLog.i(TAG, "webViewBundle: starting deferred image download src=" + cache.src);
             startFetchWebImage(target, cache, cache.src);
             return null;
         }
         if (cache.inFlight && !cache.ready) {
             sWebAwaitingGeneration = sGestureGeneration;
             sWebAwaitingViewRef = new WeakReference<>(target);
-            Log.i(TAG, "webViewBundle: async extraction in-flight for " + target.getClass().getName());
+            PortalLog.i(TAG, "webViewBundle: async extraction in-flight for " + target.getClass().getName());
             return null;
         }
         return buildBundleFromWebCache(cache);
@@ -2314,12 +2374,12 @@ public final class Bridge {
                 config = getPageConfig.invoke(manager, token);
             } catch (Throwable throwable) {
                 // AES service is not running: fall through to synthetic config.
-                Log.w(TAG, "system PageConfig unavailable: "
+                PortalLog.w(TAG, "system PageConfig unavailable: "
                         + throwable.getClass().getSimpleName() + ": " + throwable.getMessage());
             }
             return augment(config);
         } catch (Throwable throwable) {
-            Log.w(TAG, "getPageConfig failed", throwable);
+            PortalLog.w(TAG, "getPageConfig failed", throwable);
             return null;
         }
     }
@@ -2329,7 +2389,7 @@ public final class Bridge {
         Class<?> pageConfigClass = Class.forName("miui.contentcatcher.sdk.data.PageConfig");
         if (config == null) {
             config = pageConfigClass.newInstance();
-            Log.i(TAG, "synthesised PageConfig (AES service absent)");
+            PortalLog.i(TAG, "synthesised PageConfig (AES service absent)");
         }
 
         Object featuresObject = null;
@@ -2350,7 +2410,7 @@ public final class Bridge {
 
         addFeature(features, "pick_mode", "text_pick", "NativeTextCatcher");
         addFeature(features, "image_pick_mode", "image_pick", "ImageViewCatcher");
-        Log.i(TAG, "PageConfig features=" + features.size());
+        PortalLog.i(TAG, "PageConfig features=" + features.size());
         return config;
     }
 
@@ -2412,7 +2472,7 @@ public final class Bridge {
             if (isWeChat(view)) {
                 Bundle wechatFile = extractWeChatFile(view);
                 if (wechatFile != null && isBundleMeaningful(wechatFile)) {
-                    Log.i(TAG, "preExtract hit WeChat file: " + wechatFile.getString("fileName"));
+                    PortalLog.i(TAG, "preExtract hit WeChat file: " + wechatFile.getString("fileName"));
                     return wechatFile;
                 }
             }
@@ -2431,13 +2491,13 @@ public final class Bridge {
                 if (needsAnimatedProbe(view, result)) {
                     attachAnimatedSource(view, result);
                 }
-                Log.d(TAG, "preExtract hit type=" + result.getInt("catchType", 0)
+                PortalLog.d(TAG, "preExtract hit type=" + result.getInt("catchType", 0)
                         + " view=" + view.getClass().getName());
                 return result;
             }
             return null;
         } catch (Throwable throwable) {
-            Log.w(TAG, "preExtract failed", throwable);
+            PortalLog.w(TAG, "preExtract failed", throwable);
             return null;
         }
     }
@@ -2537,7 +2597,7 @@ public final class Bridge {
                     if (preview != null) {
                         bundle.putParcelable("viewBitmap", preview);
                     }
-                    Log.i(TAG, "weibo remote image url hit " + remoteUrl);
+                    PortalLog.i(TAG, "weibo remote image url hit " + remoteUrl);
                     return bundle;
                 }
                 return null;
@@ -2616,11 +2676,13 @@ public final class Bridge {
                 } catch (Throwable ignored) {
                 }
             }
-            Log.i(TAG, "file hit " + name + " size=" + bundle.getLong("fileSize", -1)
+            // Both apps may expose a static thumbnail descriptor for a GIF.
+            if (needsAnimatedProbe(view, bundle)) attachAnimatedSource(view, bundle);
+            PortalLog.i(TAG, "file hit " + name + " size=" + bundle.getLong("fileSize", -1)
                     + " preview=" + describeBitmap(bundle));
             return bundle;
         } catch (Throwable throwable) {
-            Log.d(TAG, "extractFile failed: " + throwable);
+            PortalLog.d(TAG, "extractFile failed: " + throwable);
             return null;
         }
     }
@@ -2673,7 +2735,7 @@ public final class Bridge {
      * field; it lives in DraweeHolder -> controller -> ImageRequest. A
      * bounded identity-walk recovers it without linking against Fresco.
      */
-    private static String findRemoteImageUrl(View view) {
+    static String findRemoteImageUrl(View view) {
         if (view == null || !isImageLikeView(view)) {
             return null;
         }
@@ -3019,7 +3081,7 @@ public final class Bridge {
             }
             return pfd;
         } catch (Throwable throwable) {
-            Log.d(TAG, "openPfd failed: " + throwable);
+            PortalLog.d(TAG, "openPfd failed: " + throwable);
             return null;
         }
     }
@@ -3064,6 +3126,9 @@ public final class Bridge {
             // The stock fetcher already found content. Keep its result instead
             // of running a second, potentially expensive extraction pass.
             if (origin != null && isBundleMeaningful(origin)) {
+                if (isTouchInsideView(view) && needsAnimatedProbe(view, origin)) {
+                    attachAnimatedSource(view, origin);
+                }
                 return sanitizeBundle(origin);
             }
             if (view != null && sLastPreExtractGen == sGestureGeneration
@@ -3081,18 +3146,18 @@ public final class Bridge {
             }
             Bundle result = extractContentColorOS(view, flags | 2);
             if (result != null && isBundleMeaningful(result)) {
-                Log.i(TAG, "enhance hit " + result.getString("viewContent", "")
+                PortalLog.i(TAG, "enhance hit " + result.getString("viewContent", "")
                         + " catchType=" + result.getInt("catchType", 0)
                         + " bitmap=" + describeBitmap(result)
                         + " view=" + view.getClass().getName());
                 return result;
             }
-            Log.i(TAG, "enhance miss view=" + (view == null ? "null" : view.getClass().getName())
+            PortalLog.i(TAG, "enhance miss view=" + (view == null ? "null" : view.getClass().getName())
                     + " flags=" + flags
                     + " origin=" + (origin == null ? "null" : origin.getString("viewContent")));
             return sanitizeBundle(origin);
         } catch (Throwable throwable) {
-            Log.w(TAG, "enhance failed", throwable);
+            PortalLog.w(TAG, "enhance failed", throwable);
             return sanitizeBundle(origin);
         }
     }
@@ -3123,7 +3188,7 @@ public final class Bridge {
         String text = bundle.getString("viewContent");
         if (!TextUtils.isEmpty(text)) {
             if (!isMeaningfulUserText(text)) {
-                Log.i(TAG, "sanitized junk text from origin: '" + text + "'");
+                PortalLog.i(TAG, "sanitized junk text from origin: '" + text + "'");
                 bundle.remove("viewContent");
                 if (bundle.getParcelable("viewBitmap") == null
                         && bundle.getParcelable("filePfd") == null
@@ -3153,7 +3218,7 @@ public final class Bridge {
                     Bundle b = new Bundle();
                     b.putParcelable("viewBitmap", toSoftwareBitmap(viewerBitmap));
                     b.putInt("catchType", 2);
-                    Log.i(TAG, "telegram hit viewer photo " + viewerBitmap.getWidth() + "x" + viewerBitmap.getHeight());
+                    PortalLog.i(TAG, "telegram hit viewer photo " + viewerBitmap.getWidth() + "x" + viewerBitmap.getHeight());
                     return b;
                 }
             }
@@ -3163,7 +3228,7 @@ public final class Bridge {
             Rect photoRect = wantBitmap ? telegramPhotoRect(view) : null;
             boolean onPhoto = photoRect != null && rectContainsLocalPoint(view, photoRect, rawX, rawY);
             if (photoRect != null) {
-                Log.i(TAG, "telegram photoRect=" + photoRect.toShortString() + " onPhoto=" + onPhoto);
+                PortalLog.i(TAG, "telegram photoRect=" + photoRect.toShortString() + " onPhoto=" + onPhoto);
             } else {
                 logTelegramDiagnostics(view);
             }
@@ -3173,7 +3238,7 @@ public final class Bridge {
                     Bundle b = new Bundle();
                     b.putParcelable("viewBitmap", toSoftwareBitmap(bmp));
                     b.putInt("catchType", 2);
-                    Log.i(TAG, "telegram hit photo (touch on image) " + bmp.getWidth() + "x" + bmp.getHeight());
+                    PortalLog.i(TAG, "telegram hit photo (touch on image) " + bmp.getWidth() + "x" + bmp.getHeight());
                     return b;
                 }
             } else if (wantBitmap && photoRect == null) {
@@ -3183,14 +3248,14 @@ public final class Bridge {
                 Rect textRect = telegramTextRect(view);
                 if (textRect != null) {
                     boolean onText = rectContainsLocalPoint(view, textRect, rawX, rawY);
-                    Log.i(TAG, "telegram textRect=" + textRect.toShortString() + " onText=" + onText);
+                    PortalLog.i(TAG, "telegram textRect=" + textRect.toShortString() + " onText=" + onText);
                     if (!onText) {
                         Bitmap bmp = extractTelegramBitmap(view);
                         if (bmp != null && !bmp.isRecycled() && bmp.getWidth() >= 60 && bmp.getHeight() >= 60) {
                             Bundle b = new Bundle();
                             b.putParcelable("viewBitmap", toSoftwareBitmap(bmp));
                             b.putInt("catchType", 2);
-                            Log.i(TAG, "telegram hit photo (touch outside text block) "
+                            PortalLog.i(TAG, "telegram hit photo (touch outside text block) "
                                     + bmp.getWidth() + "x" + bmp.getHeight());
                             return b;
                         }
@@ -3204,7 +3269,7 @@ public final class Bridge {
                     Bundle b = new Bundle();
                     b.putString("viewContent", text);
                     b.putInt("catchType", 1);
-                    Log.i(TAG, "telegram hit text=" + text.length() + " chars");
+                    PortalLog.i(TAG, "telegram hit text=" + text.length() + " chars");
                     return b;
                 }
             }
@@ -3215,12 +3280,12 @@ public final class Bridge {
                     Bundle b = new Bundle();
                     b.putParcelable("viewBitmap", toSoftwareBitmap(bmp));
                     b.putInt("catchType", 2);
-                    Log.i(TAG, "telegram hit photo " + bmp.getWidth() + "x" + bmp.getHeight());
+                    PortalLog.i(TAG, "telegram hit photo " + bmp.getWidth() + "x" + bmp.getHeight());
                     return b;
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "extractTelegramContent failed", throwable);
+            PortalLog.w(TAG, "extractTelegramContent failed", throwable);
         }
         return null;
     }
@@ -3231,7 +3296,7 @@ public final class Bridge {
      */
     private static void logTelegramDiagnostics(View view) {
         try {
-            Log.i(TAG, "telegram diag cell=" + view.getClass().getName()
+            PortalLog.i(TAG, "telegram diag cell=" + view.getClass().getName()
                     + " size=" + view.getWidth() + "x" + view.getHeight());
             for (Class<?> c = view.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                 for (Field f : c.getDeclaredFields()) {
@@ -3243,19 +3308,19 @@ public final class Bridge {
                             try {
                                 f.setAccessible(true);
                                 Object v = f.getType() == int.class ? (Object) f.getInt(view) : (Object) f.getFloat(view);
-                                Log.i(TAG, "   cell." + f.getName() + "=" + v);
+                                PortalLog.i(TAG, "   cell." + f.getName() + "=" + v);
                             } catch (Throwable ignored) {
                             }
                         }
                         continue;
                     }
                     if (!type.contains("ImageReceiver") && !type.contains("image")) continue;
-                    Log.i(TAG, "telegram diag field " + c.getSimpleName() + "." + f.getName() + " : " + type);
+                    PortalLog.i(TAG, "telegram diag field " + c.getSimpleName() + "." + f.getName() + " : " + type);
                     try {
                         f.setAccessible(true);
                         Object receiver = f.get(view);
                         if (receiver == null) {
-                            Log.i(TAG, "   (null)");
+                            PortalLog.i(TAG, "   (null)");
                             continue;
                         }
                         StringBuilder sb = new StringBuilder("   recv");
@@ -3263,13 +3328,13 @@ public final class Bridge {
                             sb.append(' ').append(rn).append('=').append(floatFieldOf(receiver, rn));
                         }
                         sb.append(" bitmap=").append(describeReceiverBitmap(receiver));
-                        Log.i(TAG, sb.toString());
+                        PortalLog.i(TAG, sb.toString());
                     } catch (Throwable ignored) {
                     }
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "logTelegramDiagnostics failed", throwable);
+            PortalLog.w(TAG, "logTelegramDiagnostics failed", throwable);
         }
     }
 
@@ -3325,7 +3390,7 @@ public final class Bridge {
                 }
             }
             if (outer == null) {
-                Log.i(TAG, "telegram viewer: no outer PhotoViewer found");
+                PortalLog.i(TAG, "telegram viewer: no outer PhotoViewer found");
                 return null;
             }
             Bitmap best = null;
@@ -3345,7 +3410,7 @@ public final class Bridge {
             }
             return best;
         } catch (Throwable throwable) {
-            Log.w(TAG, "extractTelegramViewerBitmap failed", throwable);
+            PortalLog.w(TAG, "extractTelegramViewerBitmap failed", throwable);
             return null;
         }
     }
@@ -3512,12 +3577,12 @@ public final class Bridge {
                 ext = title.substring(title.lastIndexOf('.') + 1);
             }
 
-            Log.i(TAG, "extractWeChatFile meta: title=" + title + " ext=" + ext + " len=" + totalLen + " md5=" + md5);
+            PortalLog.i(TAG, "extractWeChatFile meta: title=" + title + " ext=" + ext + " len=" + totalLen + " md5=" + md5);
 
             // 3. Search for physical file in WeChat internal and external storage
             File file = findWeChatPhysicalFile(ctx, title, ext, totalLen, md5);
             if (file == null || !file.isFile() || file.length() <= 0) {
-                Log.w(TAG, "extractWeChatFile: physical file not found on disk for title=" + title);
+                PortalLog.w(TAG, "extractWeChatFile: physical file not found on disk for title=" + title);
                 sMainHandler.post(() -> {
                     try {
                         Toast.makeText(ctx, "请先在微信中下载该文件", Toast.LENGTH_SHORT).show();
@@ -3526,7 +3591,7 @@ public final class Bridge {
                 return null;
             }
 
-            Log.i(TAG, "extractWeChatFile hit file=" + file.getAbsolutePath() + " (" + file.length() + " bytes)");
+            PortalLog.i(TAG, "extractWeChatFile hit file=" + file.getAbsolutePath() + " (" + file.length() + " bytes)");
 
             // 4. Open ParcelFileDescriptor
             ParcelFileDescriptor pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
@@ -3558,23 +3623,23 @@ public final class Bridge {
             try {
                 View bubble = findWeChatBubbleView(view);
                 if (bubble == null) bubble = view;
-                Log.i(TAG, "extractWeChatFile: bubble view=" + bubble.getClass().getName()
+                PortalLog.i(TAG, "extractWeChatFile: bubble view=" + bubble.getClass().getName()
                         + " (" + bubble.getWidth() + "x" + bubble.getHeight() + ")");
                 Bitmap preview = viewToBitmap(bubble);
                 if (preview == null) {
                     preview = extractImageBitmap(bubble);
                 }
                 if (preview != null) {
-                    Log.i(TAG, "extractWeChatFile: bubble bitmap=" + preview.getWidth() + "x" + preview.getHeight());
+                    PortalLog.i(TAG, "extractWeChatFile: bubble bitmap=" + preview.getWidth() + "x" + preview.getHeight());
                     bundle.putParcelable("viewBitmap", scaleDown(toSoftwareBitmap(preview), 720));
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "extractWeChatFile: snapshot bubble failed", t);
+                PortalLog.w(TAG, "extractWeChatFile: snapshot bubble failed", t);
             }
 
             return bundle;
         } catch (Throwable t) {
-            Log.w(TAG, "extractWeChatFile failed", t);
+            PortalLog.w(TAG, "extractWeChatFile failed", t);
             return null;
         }
     }
@@ -3804,7 +3869,7 @@ public final class Bridge {
                                 // 1. Same dir .ref/d/<uuid> (e.g. attachment/.ref/d/<uuid>)
                                 File refD = new File(new File(parent, ".ref"), "d/" + uuid);
                                 if (refD.isFile() && refD.length() > 0) {
-                                    Log.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
+                                    PortalLog.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
                                             + " -> " + refD.getAbsolutePath() + " (" + refD.length() + " bytes)");
                                     return refD;
                                 }
@@ -3813,13 +3878,13 @@ public final class Bridge {
                                 if (accountDir != null) {
                                     File attachRef = new File(accountDir, "attachment/.ref/d/" + uuid);
                                     if (attachRef.isFile() && attachRef.length() > 0) {
-                                        Log.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
+                                        PortalLog.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
                                                 + " -> " + attachRef.getAbsolutePath() + " (" + attachRef.length() + " bytes)");
                                         return attachRef;
                                     }
                                     File mediaRef = new File(accountDir, "message/media/.ref/d/" + uuid);
                                     if (mediaRef.isFile() && mediaRef.length() > 0) {
-                                        Log.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
+                                        PortalLog.i(TAG, "resolveWeChatRefFile: resolved " + f.getName()
                                                 + " -> " + mediaRef.getAbsolutePath() + " (" + mediaRef.length() + " bytes)");
                                         return mediaRef;
                                     }
@@ -4108,7 +4173,7 @@ public final class Bridge {
         View cur = view;
         for (int d = 0; cur != null && d < 8; d++) {
             Drawable bg = cur.getBackground();
-            Log.i(TAG, "wechat hierarchy [" + d + "] " + cur.getClass().getName()
+            PortalLog.i(TAG, "wechat hierarchy [" + d + "] " + cur.getClass().getName()
                     + " " + cur.getWidth() + "x" + cur.getHeight()
                     + " bg=" + (bg != null ? bg.getClass().getSimpleName() : "null")
                     + " pad=" + cur.getPaddingLeft() + "," + cur.getPaddingTop()
@@ -4270,7 +4335,7 @@ public final class Bridge {
             }
             sRuleTableByActivity = byActivity;
             sRuleTablePkg = pkg;
-            Log.i(TAG, "drag rules ready for " + pkg + ": " + rows + " rules / " + byActivity.size() + " activities");
+            PortalLog.i(TAG, "drag rules ready for " + pkg + ": " + rows + " rules / " + byActivity.size() + " activities");
         }
     }
 
@@ -4300,7 +4365,7 @@ public final class Bridge {
         try {
             hits = computeRuleHits(root);
         } catch (Throwable throwable) {
-            Log.w(TAG, "rule resolve failed", throwable);
+            PortalLog.w(TAG, "rule resolve failed", throwable);
         }
         sRuleHitCache = hits;
         sRuleHitGestureAt = sDownAt;
@@ -4337,7 +4402,7 @@ public final class Bridge {
             rules = byActivity.get("*");
         }
         if (rules == null || rules.isEmpty()) {
-            Log.d(TAG, "rule miss (activity) pkg=" + pkg + " act=" + activity);
+            PortalLog.d(TAG, "rule miss (activity) pkg=" + pkg + " act=" + activity);
             return null;
         }
         float rawX = getTouchRawX();
@@ -4372,17 +4437,17 @@ public final class Bridge {
                 }
                 if (!innermost && view != innermostView) {
                     if (fingerOnWeb && !"web".equals(rule.type)) {
-                        Log.d(TAG, "rule skip " + rule.type + "@" + view.getClass().getSimpleName()
+                        PortalLog.d(TAG, "rule skip " + rule.type + "@" + view.getClass().getSimpleName()
                                 + " (finger is on webview)");
                         continue;
                     }
                     if (fingerOnText && "image".equals(rule.type)) {
-                        Log.d(TAG, "rule skip image@" + view.getClass().getSimpleName()
+                        PortalLog.d(TAG, "rule skip image@" + view.getClass().getSimpleName()
                                 + " (finger is on text)");
                         continue;
                     }
                     if (fingerOnImage && "text".equals(rule.type)) {
-                        Log.d(TAG, "rule skip text@" + view.getClass().getSimpleName()
+                        PortalLog.d(TAG, "rule skip text@" + view.getClass().getSimpleName()
                                 + " (finger is on image)");
                         continue;
                     }
@@ -4395,7 +4460,7 @@ public final class Bridge {
             }
         }
         if (hits.isEmpty()) {
-            Log.i(TAG, "rule miss (view) pkg=" + pkg + " act=" + activity
+            PortalLog.i(TAG, "rule miss (view) pkg=" + pkg + " act=" + activity
                     + " rules=" + rules.size() + " chain=" + chain.size());
             return null;
         }
@@ -4664,7 +4729,7 @@ public final class Bridge {
                 continue;
             }
             extracted.putString("ruleHit", hit.rule.describe());
-            Log.i(TAG, "preExtract rule=" + hit.rule.describe()
+            PortalLog.i(TAG, "preExtract rule=" + hit.rule.describe()
                     + " view=" + hit.view.getClass().getName()
                     + " asked=" + view.getClass().getName()
                     + (requireAncestor ? "" : " (fallback)"));
@@ -4690,7 +4755,9 @@ public final class Bridge {
                         bundle.putInt("catchType", 2);
                         result = bundle;
                     }
-                } else if (needsAnimatedProbe(view, result)) {
+                }
+                // Rule bitmap fallbacks need the same source lookup as heuristics.
+                if (needsAnimatedProbe(view, result)) {
                     attachAnimatedSource(view, result);
                 }
             } else if ("file".equals(type) || "video".equals(type)) {
@@ -4706,7 +4773,7 @@ public final class Bridge {
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "extractRuleContent failed", throwable);
+            PortalLog.w(TAG, "extractRuleContent failed", throwable);
         }
         return result;
     }
@@ -4775,6 +4842,9 @@ public final class Bridge {
         boolean wantBitmap = (flags & 2) != 0;
         float rawX = getTouchRawX();
         float rawY = getTouchRawY();
+        Context sourceContext = view.getContext();
+        boolean qqImagePointOnly = sourceContext != null
+                && "com.tencent.mobileqq".equals(sourceContext.getPackageName());
 
         // 0. Telegram ChatMessageCell / BackupImageView direct extraction
         Bundle tg = extractTelegramContent(view, rawX, rawY, wantText, wantBitmap);
@@ -4786,7 +4856,7 @@ public final class Bridge {
         if (isWeChat(view)) {
             Bundle wechatFile = extractWeChatFile(view);
             if (wechatFile != null && isBundleMeaningful(wechatFile)) {
-                Log.i(TAG, "extractContentColorOS: WeChat file hit: " + wechatFile.getString("fileName"));
+                PortalLog.i(TAG, "extractContentColorOS: WeChat file hit: " + wechatFile.getString("fileName"));
                 return wechatFile;
             }
         }
@@ -4850,7 +4920,7 @@ public final class Bridge {
             View rootView = target.getRootView();
             if (rootView != null) {
                 View nonComposeLeaf = findDeepTouchView(rootView, rawX, rawY, true /* skipCompose */);
-                Log.i(TAG, "hybrid pass-through: " + (nonComposeLeaf == null ? "null" : nonComposeLeaf.getClass().getName()));
+                PortalLog.i(TAG, "hybrid pass-through: " + (nonComposeLeaf == null ? "null" : nonComposeLeaf.getClass().getName()));
                 if (nonComposeLeaf != null && nonComposeLeaf != target) {
                     target = nonComposeLeaf;
                 }
@@ -4877,7 +4947,7 @@ public final class Bridge {
             if (anchored != null) {
                 Bundle deep = extractContentColorOS(anchored, flags);
                 if (deep != null && isBundleMeaningful(deep)) {
-                    Log.d(TAG, "point-anchored hit " + anchored.getClass().getName());
+                    PortalLog.d(TAG, "point-anchored hit " + anchored.getClass().getName());
                     return deep;
                 }
             }
@@ -4892,7 +4962,9 @@ public final class Bridge {
                 }
             }
             if (wantBitmap && !isFullScreenContainer(candidate)) {
-                Bundle grpImg = extractViewGroupImage((ViewGroup) candidate);
+                Bundle grpImg = qqImagePointOnly
+                        ? extractViewGroupImageAtPoint((ViewGroup) candidate, rawX, rawY)
+                        : extractViewGroupImage((ViewGroup) candidate);
                 if (grpImg != null && isBundleMeaningful(grpImg)) {
                     return grpImg;
                 }
@@ -4913,12 +4985,20 @@ public final class Bridge {
                 }
             }
             if (wantBitmap && isAcceptableImageView(candidate)) {
-                Bitmap bitmap = extractImageBitmap(candidate);
-                if (bitmap != null) {
-                    Bundle b = new Bundle();
-                    b.putParcelable("viewBitmap", bitmap);
-                    b.putInt("catchType", 2);
-                    return b;
+                if (qqImagePointOnly && candidate instanceof ViewGroup) {
+                    Bundle pointImage = extractViewGroupImageAtPoint(
+                            (ViewGroup) candidate, rawX, rawY);
+                    if (pointImage != null && isBundleMeaningful(pointImage)) {
+                        return pointImage;
+                    }
+                } else {
+                    Bitmap bitmap = extractImageBitmap(candidate);
+                    if (bitmap != null) {
+                        Bundle b = new Bundle();
+                        b.putParcelable("viewBitmap", bitmap);
+                        b.putInt("catchType", 2);
+                        return b;
+                    }
                 }
             }
             // Check siblings of candidate inside candidate's parent
@@ -4929,8 +5009,11 @@ public final class Bridge {
                     if (sibling == candidate || sibling.getVisibility() != View.VISIBLE) continue;
                     int[] loc = new int[2];
                     sibling.getLocationOnScreen(loc);
-                    if (rawX >= loc[0] - 30 && rawX <= loc[0] + sibling.getWidth() + 30
-                            && rawY >= loc[1] - 30 && rawY <= loc[1] + sibling.getHeight() + 30) {
+                    int siblingSlop = qqImagePointOnly ? 0 : 30;
+                    if (rawX >= loc[0] - siblingSlop
+                            && rawX <= loc[0] + sibling.getWidth() + siblingSlop
+                            && rawY >= loc[1] - siblingSlop
+                            && rawY <= loc[1] + sibling.getHeight() + siblingSlop) {
                         if (wantText) {
                             Bundle custom = extractCustomText(sibling);
                             if (custom != null && isBundleMeaningful(custom)) {
@@ -4944,12 +5027,20 @@ public final class Bridge {
                             }
                         }
                         if (wantBitmap && isAcceptableImageView(sibling)) {
-                            Bitmap bitmap = extractImageBitmap(sibling);
-                            if (bitmap != null) {
-                                Bundle b = new Bundle();
-                                b.putParcelable("viewBitmap", bitmap);
-                                b.putInt("catchType", 2);
-                                return b;
+                            if (qqImagePointOnly && sibling instanceof ViewGroup) {
+                                Bundle pointImage = extractViewGroupImageAtPoint(
+                                        (ViewGroup) sibling, rawX, rawY);
+                                if (pointImage != null && isBundleMeaningful(pointImage)) {
+                                    return pointImage;
+                                }
+                            } else {
+                                Bitmap bitmap = extractImageBitmap(sibling);
+                                if (bitmap != null) {
+                                    Bundle b = new Bundle();
+                                    b.putParcelable("viewBitmap", bitmap);
+                                    b.putInt("catchType", 2);
+                                    return b;
+                                }
                             }
                         }
                     }
@@ -5148,6 +5239,44 @@ public final class Bridge {
     private static Bundle extractViewGroupImage(ViewGroup group) {
         if (group == null) return null;
         return findFirstImageRecursively(group, 0);
+    }
+
+    /**
+     * QQ chat rows can contain wallpaper and message-image descendants. Pick only
+     * the topmost acceptable image actually under the finger, not the first image
+     * encountered in the row.
+     */
+    private static Bundle extractViewGroupImageAtPoint(ViewGroup group, float rawX, float rawY) {
+        View image = findTopImageAtPoint(group, rawX, rawY, 0);
+        if (image == null) return null;
+        Bitmap bitmap = extractImageBitmap(image);
+        if (bitmap == null) return null;
+        Bundle result = new Bundle();
+        result.putParcelable("viewBitmap", bitmap);
+        result.putInt("catchType", 2);
+        attachAnimatedSource(image, result);
+        PortalLog.i(TAG, "QQ point image selected view=" + image.getClass().getName()
+                + " size=" + image.getWidth() + "x" + image.getHeight());
+        return result;
+    }
+
+    /** Walk only rendered child bounds containing the touch point, front to back. */
+    private static View findTopImageAtPoint(View root, float rawX, float rawY, int depth) {
+        if (root == null || depth > 8 || root.getVisibility() != View.VISIBLE
+                || !isRenderedOnScreen(root) || !rectContainsPoint(root, rawX, rawY, 0)) return null;
+        if (root instanceof ViewGroup && !isComposeView(root) && !isWebViewLike(root)) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View child = group.getChildAt(i);
+                if (child == null || child.getVisibility() != View.VISIBLE
+                        || isPassthroughOverlay(child) || !isRenderedOnScreen(child)
+                        || !rectContainsPoint(child, rawX, rawY, 0)) continue;
+                View hit = findTopImageAtPoint(child, rawX, rawY, depth + 1);
+                if (hit != null) return hit;
+            }
+        }
+        return root instanceof ViewGroup ? null
+                : (isAcceptableImageView(root) ? root : null);
     }
 
     private static Bundle findFirstImageRecursively(ViewGroup group, int depth) {
@@ -5402,6 +5531,17 @@ public final class Bridge {
         }
     }
 
+    private static boolean hasWeChatImageMessageParent(View view) {
+        ViewParent parent = view.getParent();
+        for (int depth = 0; parent instanceof View && depth < 3; depth++) {
+            if ("ChattingImgMvvmView".equals(parent.getClass().getSimpleName())) {
+                return true;
+            }
+            parent = parent.getParent();
+        }
+        return false;
+    }
+
     private static boolean isInvalidViewId(View view) {
         if (view == null || view.getContext() == null) {
             return false;
@@ -5414,10 +5554,13 @@ public final class Bridge {
         if (isLargeImageOnScreen(view)) {
             return false;
         }
-        // 1. WeChat (com.tencent.mm): reject avatar/thumbnail with empty contentDescription
+        // 1. WeChat: anonymous ImageViews can be avatars, masks OR message
+        // thumbnails. Message-image ancestry is authoritative even when the
+        // thumbnail has no accessibility description; do not blacklist it.
         if ("com.tencent.mm".equals(pkg)) {
             if ("ImageView".equals(view.getClass().getSimpleName())
-                    && TextUtils.isEmpty(view.getContentDescription())) {
+                    && TextUtils.isEmpty(view.getContentDescription())
+                    && !hasWeChatImageMessageParent(view)) {
                 return true;
             }
         }
@@ -5597,7 +5740,7 @@ public final class Bridge {
         try {
             Bitmap tg = extractTelegramBitmap(view);
             if (tg != null && !tg.isRecycled() && tg.getWidth() >= 60 && tg.getHeight() >= 60) {
-                Log.i(TAG, "extractImageBitmap: extracted Telegram bitmap " + tg.getWidth() + "x" + tg.getHeight());
+                PortalLog.i(TAG, "extractImageBitmap: extracted Telegram bitmap " + tg.getWidth() + "x" + tg.getHeight());
                 return toSoftwareBitmap(tg);
             }
             Bitmap source = null;
@@ -5648,7 +5791,7 @@ public final class Bridge {
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "extractImageBitmap failed", throwable);
+            PortalLog.w(TAG, "extractImageBitmap failed", throwable);
         }
         return null;
     }
@@ -5936,7 +6079,7 @@ public final class Bridge {
                 return software;
             }
         } catch (Throwable t) {
-            Log.w(TAG, "toSoftwareBitmap failed", t);
+            PortalLog.w(TAG, "toSoftwareBitmap failed", t);
             try {
                 Bitmap software = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(), Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(software);
@@ -6108,13 +6251,13 @@ public final class Bridge {
             if (bestX1 > 0 || bestX2 < w - 1 || bestY1 > 0 || bestY2 < h - 1) {
                 int newW = bestX2 - bestX1 + 1;
                 int newH = bestY2 - bestY1 + 1;
-                Log.i(TAG, "trimLetterbox: (" + w + "x" + h + ") -> (" + newW + "x" + newH + ") at " + bestX1 + "," + bestY1);
+                PortalLog.i(TAG, "trimLetterbox: (" + w + "x" + h + ") -> (" + newW + "x" + newH + ") at " + bestX1 + "," + bestY1);
                 Bitmap trimmed = Bitmap.createBitmap(src, bestX1, bestY1, newW, newH);
                 src.recycle();
                 return trimmed;
             }
         } catch (Throwable e) {
-            Log.w(TAG, "trimLetterbox error", e);
+            PortalLog.w(TAG, "trimLetterbox error", e);
         }
         return src;
     }
@@ -6170,7 +6313,7 @@ public final class Bridge {
                 Bitmap bmp = extractImageBitmap(v);
                 if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 100 && bmp.getHeight() > 100) {
                     if (r.contains((int) rawX, (int) rawY)) {
-                        Log.i(TAG, "findNativeImageViewBitmap: hit under touch (" + bmp.getWidth() + "x" + bmp.getHeight() + ") " + v.getClass().getName()
+                        PortalLog.i(TAG, "findNativeImageViewBitmap: hit under touch (" + bmp.getWidth() + "x" + bmp.getHeight() + ") " + v.getClass().getName()
                                 + (nodeBounds == null ? "" : " node=" + nodeBounds.toShortString()));
                         return bmp;
                     }
@@ -6183,7 +6326,7 @@ public final class Bridge {
             }
         }
         if (bestBmp != null) {
-            Log.i(TAG, "findNativeImageViewBitmap: picked largest candidate (" + bestBmp.getWidth() + "x" + bestBmp.getHeight() + ")");
+            PortalLog.i(TAG, "findNativeImageViewBitmap: picked largest candidate (" + bestBmp.getWidth() + "x" + bestBmp.getHeight() + ")");
         }
         return bestBmp;
     }
@@ -6217,7 +6360,7 @@ public final class Bridge {
             double mean = sum / (double) n;
             double var = sumSq / (double) n - mean * mean;
             double std = var <= 0 ? 0 : Math.sqrt(var);
-            Log.d(TAG, "bitmapHasContent std=" + (int) std + " colors=" + colors.size());
+            PortalLog.d(TAG, "bitmapHasContent std=" + (int) std + " colors=" + colors.size());
             return std >= 6.0 || colors.size() >= 6;
         } catch (Throwable ignored) {
             return true;
@@ -6259,7 +6402,7 @@ public final class Bridge {
                 if (fromLayout != null) return fromLayout;
             }
         } catch (Throwable e) {
-            Log.w(TAG, "extractBitmapFromComposeSemantics err: " + e);
+            PortalLog.w(TAG, "extractBitmapFromComposeSemantics err: " + e);
         }
         return null;
     }
@@ -6400,14 +6543,14 @@ public final class Bridge {
             if (isWebViewLike(v)) {
                 Bundle web = webViewBundle(v);
                 if (web != null && isBundleMeaningful(web)) {
-                    Log.i(TAG, "hybrid compose hit WebView " + v.getClass().getName());
+                    PortalLog.i(TAG, "hybrid compose hit WebView " + v.getClass().getName());
                     return web;
                 }
             }
             if (wantBitmap) {
                 Bundle file = extractFile(v);
                 if (file != null && isBundleMeaningful(file)) {
-                    Log.i(TAG, "hybrid compose hit file " + v.getClass().getName());
+                    PortalLog.i(TAG, "hybrid compose hit file " + v.getClass().getName());
                     return file;
                 }
                 if (isAcceptableImageView(v) || v instanceof ImageView) {
@@ -6416,7 +6559,7 @@ public final class Bridge {
                         Bundle b = new Bundle();
                         b.putParcelable("viewBitmap", toSoftwareBitmap(bmp));
                         b.putInt("catchType", 2);
-                        Log.i(TAG, "hybrid compose hit native ImageView " + bmp.getWidth() + "x" + bmp.getHeight());
+                        PortalLog.i(TAG, "hybrid compose hit native ImageView " + bmp.getWidth() + "x" + bmp.getHeight());
                         return b;
                     }
                 }
@@ -6476,7 +6619,7 @@ public final class Bridge {
                         touchY = rawY;
                         space = "raw";
                     }
-                    Log.i(TAG, "compose xy raw=(" + (int) rawX + "," + (int) rawY + ")"
+                    PortalLog.i(TAG, "compose xy raw=(" + (int) rawX + "," + (int) rawY + ")"
                             + " loc=(" + loc[0] + "," + loc[1] + ")"
                             + " local=(" + (int) localX + "," + (int) localY + ")"
                             + " touch=(" + (int) touchX + "," + (int) touchY + ") space=" + space
@@ -6484,24 +6627,24 @@ public final class Bridge {
 
                     List<ComposeSemanticsMatch> candidates = new ArrayList<>();
                     collectComposeCandidates(rootNode, 0, touchX, touchY, touchX, touchY, viewWidth, viewHeight, candidates);
-                    Log.i(TAG, "compose owner=" + owner.getClass().getName()
+                    PortalLog.i(TAG, "compose owner=" + owner.getClass().getName()
                             + " root=" + rootNode.getClass().getName()
                             + " candidates=" + candidates.size());
 
                     ComposeSemanticsMatch best = pickBestComposeMatch(candidates, viewWidth, viewHeight);
                     if (best != null) {
-                        Log.i(TAG, "compose pick " + best.describe()
+                        PortalLog.i(TAG, "compose pick " + best.describe()
                                 + (best.hasText ? " text=«" + previewText(best.text) + "»" : ""));
                     }
                     for (int ci = 0; ci < candidates.size() && ci < 12; ci++) {
                         ComposeSemanticsMatch cm = candidates.get(ci);
-                        Log.d(TAG, "  cand[" + ci + "] " + cm.describe()
+                        PortalLog.d(TAG, "  cand[" + ci + "] " + cm.describe()
                                 + (cm.hasText ? " «" + previewText(cm.text) + "»" : ""));
                     }
                     if (best == null && wantBitmap) {
                         ComposeSemanticsMatch geom = pickBestEmptyImageCandidate(candidates, viewWidth, viewHeight);
                         if (geom != null && geom.bounds != null) {
-                            Log.i(TAG, "compose empty image candidate bounds=" + geom.bounds
+                            PortalLog.i(TAG, "compose empty image candidate bounds=" + geom.bounds
                                     + " depth=" + geom.depth + " area=" + geom.area);
                             Bundle geomResult = cropComposeImage(actualComposeView, geom.bounds, "semantics-empty");
                             if (geomResult != null && isBundleMeaningful(geomResult)) {
@@ -6514,7 +6657,7 @@ public final class Bridge {
                             Bundle b = new Bundle();
                             b.putString("viewContent", best.text);
                             b.putInt("catchType", 1);
-                            Log.i(TAG, "compose hit text=" + best.text.length() + " depth=" + best.depth);
+                            PortalLog.i(TAG, "compose hit text=" + best.text.length() + " depth=" + best.depth);
                             return b;
                         }
                         if (wantBitmap && (best.isImageLike || best.geometryImage) && best.bounds != null) {
@@ -6535,7 +6678,7 @@ public final class Bridge {
                                     // 2. Try to extract original lossless Bitmap directly from Compose Semantics / Painter / Coil!
                                     Bitmap directBmp = extractBitmapFromComposeSemantics(best.node);
                                     if (directBmp != null && !directBmp.isRecycled()) {
-                                        Log.i(TAG, "compose hit direct lossless Bitmap " + directBmp.getWidth() + "x" + directBmp.getHeight());
+                                        PortalLog.i(TAG, "compose hit direct lossless Bitmap " + directBmp.getWidth() + "x" + directBmp.getHeight());
                                         Bundle res = new Bundle();
                                         res.putParcelable("viewBitmap", toSoftwareBitmap(directBmp));
                                         res.putInt("catchType", 2);
@@ -6547,14 +6690,14 @@ public final class Bridge {
                                             loc[0] + x + w, loc[1] + y + h);
                                     Bitmap winBmp = findNativeImageViewBitmap(actualComposeView, rawX, rawY, nodeScreen);
                                     if (winBmp != null && !winBmp.isRecycled() && bitmapHasContent(winBmp)) {
-                                        Log.i(TAG, "compose hit window ImageView Bitmap " + winBmp.getWidth() + "x" + winBmp.getHeight());
+                                        PortalLog.i(TAG, "compose hit window ImageView Bitmap " + winBmp.getWidth() + "x" + winBmp.getHeight());
                                         Bundle res = new Bundle();
                                         res.putParcelable("viewBitmap", toSoftwareBitmap(winBmp));
                                         res.putInt("catchType", 2);
                                         return res;
                                     }
                                     if (winBmp != null) {
-                                        Log.i(TAG, "compose window ImageView rejected (no content / outside node " + nodeScreen.toShortString() + ")");
+                                        PortalLog.i(TAG, "compose window ImageView rejected (no content / outside node " + nodeScreen.toShortString() + ")");
                                     }
 
                                     // 4. Compose screenshot fallback with smart segmented trimming
@@ -6573,18 +6716,18 @@ public final class Bridge {
                                                 Bundle res = new Bundle();
                                                 res.putParcelable("viewBitmap", toSoftwareBitmap(clean));
                                                 res.putInt("catchType", 2);
-                                                Log.i(TAG, "compose hit image (screenshot fallback cropped) " + clean.getWidth() + "x" + clean.getHeight() + " depth=" + best.depth);
+                                                PortalLog.i(TAG, "compose hit image (screenshot fallback cropped) " + clean.getWidth() + "x" + clean.getHeight() + " depth=" + best.depth);
                                                 return res;
                                             } else {
-                                                Log.i(TAG, "compose cropped bitmap rejected (aspect=" + cleanAspect
+                                                PortalLog.i(TAG, "compose cropped bitmap rejected (aspect=" + cleanAspect
                                                         + " empty=" + !bitmapHasContent(clean) + ")");
                                             }
                                         }
                                     } else {
-                                        Log.i(TAG, "compose screenshot candidate rejected by aspect ratio: " + aspect + " (" + w + "x" + h + ")");
+                                        PortalLog.i(TAG, "compose screenshot candidate rejected by aspect ratio: " + aspect + " (" + w + "x" + h + ")");
                                     }
                                 } catch (Throwable drawErr) {
-                                    Log.w(TAG, "compose draw bitmap failed: " + drawErr);
+                                    PortalLog.w(TAG, "compose draw bitmap failed: " + drawErr);
                                 }
                             }
                         }
@@ -6599,7 +6742,7 @@ public final class Bridge {
                             Bundle b = new Bundle();
                             b.putString("viewContent", rowText);
                             b.putInt("catchType", 1);
-                            Log.i(TAG, "compose hit row subtree text=" + rowText.length());
+                            PortalLog.i(TAG, "compose hit row subtree text=" + rowText.length());
                             return b;
                         }
                     }
@@ -6611,17 +6754,17 @@ public final class Bridge {
                             Bundle b = new Bundle();
                             b.putString("viewContent", nearest);
                             b.putInt("catchType", 1);
-                            Log.i(TAG, "compose hit nearest text=" + nearest.length()
+                            PortalLog.i(TAG, "compose hit nearest text=" + nearest.length()
                                     + " «" + previewText(nearest) + "»");
                             return b;
                         }
                     }
                 }
             } else {
-                Log.i(TAG, "compose semanticsOwner miss on " + actualComposeView.getClass().getName());
+                PortalLog.i(TAG, "compose semanticsOwner miss on " + actualComposeView.getClass().getName());
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "extractCompose failed: " + throwable);
+            PortalLog.w(TAG, "extractCompose failed: " + throwable);
         }
         if (wantBitmap) {
             Bundle geom = extractComposeImageFallback(actualComposeView, rawX, rawY);
@@ -6635,7 +6778,7 @@ public final class Bridge {
                 Bundle b = new Bundle();
                 b.putString("viewContent", a11y);
                 b.putInt("catchType", 1);
-                Log.i(TAG, "compose hit via accessibility: " + a11y.length() + " chars");
+                PortalLog.i(TAG, "compose hit via accessibility: " + a11y.length() + " chars");
                 return b;
             }
         }
@@ -6661,7 +6804,7 @@ public final class Bridge {
             }
             Rect screen = findAccessibilityImageBounds(composeView, rawX, rawY);
             if (screen == null) {
-                Log.i(TAG, "compose image fallback: no accessibility bounds under touch");
+                PortalLog.i(TAG, "compose image fallback: no accessibility bounds under touch");
                 return null;
             }
             int[] loc = new int[2];
@@ -6670,7 +6813,7 @@ public final class Bridge {
                     screen.right - loc[0], screen.bottom - loc[1]);
             return cropComposeImage(composeView, local, "accessibility");
         } catch (Throwable throwable) {
-            Log.w(TAG, "compose image fallback failed", throwable);
+            PortalLog.w(TAG, "compose image fallback failed", throwable);
             return null;
         }
     }
@@ -6699,14 +6842,14 @@ public final class Bridge {
             }
             float aspect = clean.getWidth() / (float) Math.max(1, clean.getHeight());
             if (aspect < 0.5f || aspect > 2.0f) {
-                Log.i(TAG, "compose image crop rejected by aspect: " + aspect);
+                PortalLog.i(TAG, "compose image crop rejected by aspect: " + aspect);
                 clean.recycle();
                 return null;
             }
             if (!bitmapHasContent(clean)) {
                 // Cropping a flat region means we picked a background / empty
                 // state panel, not a picture. Refuse instead of dragging it.
-                Log.i(TAG, "compose image crop rejected: flat region source=" + source
+                PortalLog.i(TAG, "compose image crop rejected: flat region source=" + source
                         + " bounds=" + bounds.toShortString());
                 clean.recycle();
                 return null;
@@ -6714,11 +6857,11 @@ public final class Bridge {
             Bundle result = new Bundle();
             result.putParcelable("viewBitmap", toSoftwareBitmap(clean));
             result.putInt("catchType", 2);
-            Log.i(TAG, "compose image crop source=" + source + " bounds=" + bounds
+            PortalLog.i(TAG, "compose image crop source=" + source + " bounds=" + bounds
                     + " crop=" + clean.getWidth() + "x" + clean.getHeight());
             return result;
         } catch (Throwable throwable) {
-            Log.w(TAG, "cropComposeImage failed", throwable);
+            PortalLog.w(TAG, "cropComposeImage failed", throwable);
             return null;
         }
     }
@@ -6776,7 +6919,7 @@ public final class Bridge {
             collectAccessibilityImageBounds(root, 0, rawX, rawY, viewArea, best, bestArea);
             return best[0];
         } catch (Throwable throwable) {
-            Log.w(TAG, "findAccessibilityImageBounds failed", throwable);
+            PortalLog.w(TAG, "findAccessibilityImageBounds failed", throwable);
             return null;
         }
     }
@@ -7808,7 +7951,7 @@ public final class Bridge {
             // to drag "every comment on screen" — refuse that and let the nearest
             // single text line be picked instead.
             if (segments.size() > 6) {
-                Log.d(TAG, "compose row text refused: " + segments.size()
+                PortalLog.d(TAG, "compose row text refused: " + segments.size()
                         + " segments under " + cand.bounds.toShortString() + " depth=" + cand.depth);
                 continue;
             }
@@ -8158,7 +8301,7 @@ public final class Bridge {
             collectAccessibility(root, 0, point, best);
             return best.text;
         } catch (Throwable throwable) {
-            Log.w(TAG, "accessibilityText failed", throwable);
+            PortalLog.w(TAG, "accessibilityText failed", throwable);
             return null;
         }
     }
@@ -8249,13 +8392,13 @@ public final class Bridge {
     public static void deliverContent(Object content) {
         try {
             if (Looper.myLooper() != Looper.getMainLooper()) {
-                Log.d(TAG, "deliverContent ignored (background thread)");
+                PortalLog.d(TAG, "deliverContent ignored (background thread)");
                 return;
             }
             Context ctx = currentContext();
             ensureConfig(ctx);
             if (!sMasterSwitch || isBlacklisted(ctx) || (!sLandscapeTrigger && isLandscape(ctx))) {
-                Log.d(TAG, "deliverContent ignored (disabled, blacklisted, or landscape)");
+                PortalLog.d(TAG, "deliverContent ignored (disabled, blacklisted, or landscape)");
                 return;
             }
             if (!sGestureActive || sLongPressGate.isCancelled() || content == null
@@ -8264,12 +8407,12 @@ public final class Bridge {
                     || sPendingPayload != null
                     || sGestureState.get() != STATE_IDLE
                     || sActiveDragView != null) {
-                Log.d(TAG, "deliverContent ignored (gesture inactive or already triggered)");
+                PortalLog.d(TAG, "deliverContent ignored (gesture inactive or already triggered)");
                 return;
             }
             long elapsed = SystemClock.uptimeMillis() - sDownAt;
             if (sDownAt > 0 && elapsed < (sLongPressDurationMs - 100)) {
-                Log.w(TAG, "deliverContent arrived too early (" + elapsed + "ms < " + sLongPressDurationMs
+                PortalLog.w(TAG, "deliverContent arrived too early (" + elapsed + "ms < " + sLongPressDurationMs
                         + "ms), ignoring premature AES delivery");
                 return;
             }
@@ -8281,11 +8424,11 @@ public final class Bridge {
             // rejected every normal long press, so Bridge.deliverContent never
             // ran and no drag shadow was started.
             if (!Integer.valueOf(4).equals(catchType) && !Integer.valueOf(2).equals(catchType)) {
-                Log.d(TAG, "deliverContent ignored (non-long-press catchType=" + catchType + ")");
+                PortalLog.d(TAG, "deliverContent ignored (non-long-press catchType=" + catchType + ")");
                 return;
             }
             int size = resultMap instanceof Map ? ((Map<?, ?>) resultMap).size() : -1;
-            Log.i(TAG, "deliver content catchType=" + catchType + " mapSize=" + size);
+            PortalLog.i(TAG, "deliver content catchType=" + catchType + " mapSize=" + size);
             if (!(resultMap instanceof Map)) {
                 return;
             }
@@ -8301,7 +8444,7 @@ public final class Bridge {
                 } else {
                     summary = String.valueOf(value);
                 }
-                Log.i(TAG, "deliver item key=" + entry.getKey() + " value=" + summary);
+                PortalLog.i(TAG, "deliver item key=" + entry.getKey() + " value=" + summary);
             }
             // AES already fetched from the node under the finger after the long
             // press completed: use exactly that. Only when it produced nothing do
@@ -8322,11 +8465,11 @@ public final class Bridge {
                 // pipeline. By default keep preview only until leaving the drag circle,
                 // unless "immediate drag shadow" is enabled.
                 dismissTextSelectionUi(sLastTouchView);
-                Log.i(TAG, "deliverContent ready immediate=" + sImmediateDragShadow);
+                PortalLog.i(TAG, "deliverContent ready immediate=" + sImmediateDragShadow);
                 onRecognitionSucceeded(sLastTouchView, payload, content);
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "deliverContent failed", throwable);
+            PortalLog.w(TAG, "deliverContent failed", throwable);
         }
     }
 
@@ -8453,11 +8596,14 @@ public final class Bridge {
         if (isMangledGif(head, head.length)) {
             return true;
         }
-        return head.length >= 21
+        if (head.length >= 21
                 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
                 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50
                 && head[12] == 0x56 && head[13] == 0x50 && head[14] == 0x38 && head[15] == 0x58
-                && (head[20] & 0x02) != 0;           // VP8X flags: ANIMATION
+                && (head[20] & 0x02) != 0) {          // VP8X flags: ANIMATION
+            return true;
+        }
+        return CaptureTiming.isAnimatedHeifSequenceHead(head);   // Douyin sticker_heif (ftyp msf1)
     }
 
     // ---- Finding the animated original behind a view ------------------------------
@@ -8476,11 +8622,14 @@ public final class Bridge {
         if (isMangledGif(head, head.length)) {
             return true;                                   // QQ sticker GIF
         }
-        return head.length >= 21
+        if (head.length >= 21
                 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
                 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50
                 && head[12] == 0x56 && head[13] == 0x50 && head[14] == 0x38 && head[15] == 0x58
-                && (head[20] & 0x02) != 0;                 // animated WebP
+                && (head[20] & 0x02) != 0) {               // animated WebP
+            return true;
+        }
+        return CaptureTiming.isAnimatedHeifSequenceHead(head);   // animated HEIF image sequence
     }
 
     private static byte[] readHeadFile(java.io.File file) {
@@ -8554,14 +8703,13 @@ public final class Bridge {
         if (result.getInt("catchType", 0) != 2) {
             return false;
         }
-        if (result.getParcelable("filePfd") != null) {
-            return false;
-        }
-        if (!TextUtils.isEmpty(result.getString("fileName"))
-                || !TextUtils.isEmpty(result.getString("animatedSourcePath"))) {
-            return false;
-        }
-        return shouldProbeAnimated(view);
+        ParcelFileDescriptor pfd = result.getParcelable("filePfd");
+        return CaptureTiming.shouldProbeEncodedSource(
+                shouldProbeAnimated(view),
+                result.getInt("animatedHintId", 0) > 0
+                        || result.getBoolean("animatedProbeAttempted", false),
+                !TextUtils.isEmpty(result.getString("animatedSourcePath")),
+                pfd != null && isAnimatedDescriptor(pfd));
     }
 
     /**
@@ -8605,6 +8753,11 @@ public final class Bridge {
                 return viewName.contains("Emoji") || viewName.contains("Sticker")
                         || viewName.contains("Emoticon");
             }
+            if ("com.ss.android.ugc.aweme".equals(pkg) || "com.ss.android.ugc.aweme.lite".equals(pkg)) {
+                if (view instanceof ImageView || isImageLikeView(view)) {
+                    return true;
+                }
+            }
             return false;
         } catch (Throwable ignored) {
             return false;
@@ -8613,11 +8766,18 @@ public final class Bridge {
 
     private static final String[] ANIMATED_ACCESSOR_NAMES = {
             "getURL", "getUrl", "getUrlString", "getOriginUrl", "getSrcUrl",
-            "getSourceUri", "getUri", "getFilePath", "getLocalPath", "getImagePath",
+            "getSourceUri", "getSourceFile", "getUri", "getFilePath", "getLocalPath", "getImagePath",
             "getPath", "getSrcPath", "getCacheKey", "getRequest", "getImageRequest",
             "getParams", "getBytes", "getByteBuffer", "getSourceBytes", "getData",
             "getSource", "getDrawable", "getState", "getConstantState", "getOrigin",
-            "getOriginal", "getTarget", "getContent", "getBuffer", "getGifBuffer"
+            "getOriginal", "getTarget", "getContent", "getBuffer", "getGifBuffer",
+            "getOriginalFilePath", "getOriginalPath", "getOriginalFile", "getThumbPath",
+            "getBigMsgUrl", "getRawMsgUrl", "getMd5", "getMD5", "getEmojiInfo",
+            "getEmoji", "getFullPath", "getOriginalAbsolutePath", "getThumbAbsolutePath",
+            "getEmoticon", "getEmoticonInfo", "getElements", "getElement", "getMd5Bytes",
+            "getLocalFilePath", "getFile", "getAbsolutePath",
+            "getImageUri", "getController", "getHierarchy", "getTopLevelDrawable",
+            "getControllerBuilder"
     };
 
     private static final class AnimatedClassPlan {
@@ -8649,7 +8809,8 @@ public final class Bridge {
         List<Field> fields = new ArrayList<>();
         Class<?> cursor = type;
         int levels = 0;
-        while (cursor != null && cursor != Object.class && levels++ < 6) {
+        while (cursor != null && cursor != Object.class && cursor != View.class
+                && cursor != Context.class && levels++ < 6) {
             try {
                 for (Field field : cursor.getDeclaredFields()) {
                     if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
@@ -8671,9 +8832,46 @@ public final class Bridge {
         return plan;
     }
 
+    /**
+     * Main-thread snapshot for animated-source lookup. Capturing it is O(1): the
+     * object-graph walk (expandAnimatedProbeHint) only runs later on the staging
+     * worker, once the user really starts a drag.
+     */
+    private static final class AnimatedProbeSeed {
+        final View root;
+        final String packageName;
+        final int[] drawableGeometry;
+
+        AnimatedProbeSeed(View root, String packageName, int[] drawableGeometry) {
+            this.root = root;
+            this.packageName = packageName;
+            this.drawableGeometry = drawableGeometry;
+        }
+    }
+
+    /** One URL candidate: OPPO's UrlCandidate (value + where seen + rank score). */
+    private static final class AnimatedUrlCandidate {
+        final String mUrl;
+        final String mPath;
+        final int mScore;
+
+        AnimatedUrlCandidate(String url, String path, int score) {
+            this.mUrl = url;
+            this.mPath = path;
+            this.mScore = score;
+        }
+    }
+
     private static final class AnimatedProbeHint {
         final String packageName;
+        boolean includeStillImages() { return "com.tencent.mobileqq".equals(packageName); }
+        boolean acceptsBytes(byte[] bytes) {
+            return isAnimatedHead(bytes) || (includeStillImages()
+                    && CaptureTiming.detectImageMimeFromMagic(bytes, bytes.length) != null);
+        }
         final ArrayList<String> candidatePaths = new ArrayList<>();
+        final ArrayList<Uri> candidateUris = new ArrayList<>();
+        final ArrayList<AnimatedUrlCandidate> candidateUrls = new ArrayList<>();
         final ArrayList<byte[]> candidateBytes = new ArrayList<>();
         final ArrayList<String> hashes = new ArrayList<>();
         final int[] drawableGeometry;
@@ -8684,9 +8882,80 @@ public final class Bridge {
         }
 
         boolean isEmpty() {
-            return candidatePaths.isEmpty() && candidateBytes.isEmpty()
-                    && hashes.isEmpty() && drawableGeometry == null;
+            return candidatePaths.isEmpty() && candidateUris.isEmpty() && candidateUrls.isEmpty()
+                    && candidateBytes.isEmpty() && hashes.isEmpty() && drawableGeometry == null;
         }
+    }
+
+    /**
+     * Add one HTTP(S) URL candidate. The score is only a ranking hint: the URL is never
+     * trusted as an animated image until {@link #resolveAnimatedUrl(String)} has downloaded
+     * it and {@link #isAnimatedHead(byte[])} has accepted its magic bytes.
+     */
+    private static void addAnimationUrlCandidate(
+            AnimatedProbeHint hint, String raw, String path, int sourceScore) {
+        if (hint == null || raw == null) return;
+        String url = CaptureTiming.normalizeAnimationUrlCandidate(raw);
+        if (url == null) return;
+        int score = CaptureTiming.scoreAnimationUrl(url) + sourceScore;
+        if (score < CaptureTiming.URL_SCORE_MIN_ACCEPT) return;
+        for (int i = 0; i < hint.candidateUrls.size(); i++) {
+            AnimatedUrlCandidate old = hint.candidateUrls.get(i);
+            if (url.equals(old.mUrl)) {
+                if (score > old.mScore) {
+                    hint.candidateUrls.set(i, new AnimatedUrlCandidate(url, path, score));
+                }
+                return;
+            }
+        }
+        if (hint.candidateUrls.size() < CaptureTiming.MAX_URL_CANDIDATES) {
+            hint.candidateUrls.add(new AnimatedUrlCandidate(url, path, score));
+        }
+    }
+
+    private static String animationUrlText(Object value) {
+        if (value instanceof CharSequence) return value.toString();
+        if (value instanceof Uri) return value.toString();
+        return null;
+    }
+
+    /**
+     * OPPO's collectImageRequestUrls field part: List/Object[] fields up to 8 entries, the
+     * first entry gets the variant bonus. Other collections are left to the normal BFS.
+     */
+    private static void addAnimationUrlCandidatesFromContainer(
+            AnimatedProbeHint hint, Object value, String path, int sourceScore) {
+        if (value instanceof List) {
+            List<?> list = (List<?>) value;
+            int n = Math.min(list.size(), 8);
+            for (int i = 0; i < n; i++) {
+                String text = animationUrlText(list.get(i));
+                if (text != null) {
+                    addAnimationUrlCandidate(hint, text, path + "[" + i + "]", sourceScore
+                            + (i == 0 ? CaptureTiming.URL_SCORE_FIRST_INDEX_BONUS : 0));
+                }
+            }
+        } else if (value instanceof Object[]) {
+            Object[] array = (Object[]) value;
+            int n = Math.min(array.length, 8);
+            for (int i = 0; i < n; i++) {
+                String text = animationUrlText(array[i]);
+                if (text != null) {
+                    addAnimationUrlCandidate(hint, text, path + "[" + i + "]", sourceScore
+                            + (i == 0 ? CaptureTiming.URL_SCORE_FIRST_VARIANT_EXTRA : 0));
+                }
+            }
+        }
+    }
+
+    private static boolean isFrescoImageRequestClass(String className) {
+        return className != null
+                && className.contains("imagepipeline.request.ImageRequest");
+    }
+
+    private static boolean isFrescoSourceUriAccessor(String methodName) {
+        return "getSourceUri".equals(methodName) || "getSourceFile".equals(methodName)
+                || "getUri".equals(methodName);
     }
 
     private static final class ResolvedAnimation {
@@ -8702,15 +8971,15 @@ public final class Bridge {
     }
 
     private static final AtomicInteger sAnimatedHintSeq = new AtomicInteger();
-    private static final java.util.LinkedHashMap<Integer, AnimatedProbeHint> sPendingAnimatedHints =
-            new java.util.LinkedHashMap<Integer, AnimatedProbeHint>(8, 0.75f, false) {
+    private static final java.util.LinkedHashMap<Integer, AnimatedProbeSeed> sPendingAnimatedSeeds =
+            new java.util.LinkedHashMap<Integer, AnimatedProbeSeed>(8, 0.75f, false) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, AnimatedProbeHint> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<Integer, AnimatedProbeSeed> eldest) {
                     return size() > 8;
                 }
             };
 
-    private static AnimatedProbeHint collectAnimatedProbeHint(View root) {
+    private static AnimatedProbeSeed captureAnimatedProbeSeed(View root) {
         if (root == null) return null;
         String pkg = sMyPackageName;
         if (pkg == null) {
@@ -8721,20 +8990,75 @@ public final class Bridge {
         if ("com.tencent.mobileqq".equals(pkg) && root instanceof ImageView) {
             geometry = drawableGeometry(((ImageView) root).getDrawable());
         }
+        return new AnimatedProbeSeed(root, pkg, geometry);
+    }
+
+    private static AnimatedProbeHint expandAnimatedProbeHint(AnimatedProbeSeed seed) {
+        if (seed == null || seed.root == null) return null;
+        View root = seed.root;
+        String pkg = seed.packageName;
+        int[] geometry = seed.drawableGeometry;
         AnimatedProbeHint hint = new AnimatedProbeHint(pkg, geometry);
         java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
         java.util.ArrayDeque<Object> queue = new java.util.ArrayDeque<>();
         java.util.ArrayDeque<Integer> depths = new java.util.ArrayDeque<>();
         queue.add(root);
         depths.add(0);
-        int budget = 180;
-        while (!queue.isEmpty() && budget-- > 0) {
+        // Start at the touched image's payload, before framework View fields consume
+        // the walk budget. WeChat binds EmojiInfo to the tag too.
+        if (root.getTag() != null) {
+            queue.add(root.getTag());
+            depths.add(0);
+        }
+        if (root instanceof ImageView && ((ImageView) root).getDrawable() != null) {
+            queue.add(((ImageView) root).getDrawable());
+            depths.add(0);
+        }
+        // Keyed tags and a small number of parent tags belong to the touched
+        // message; never walk parent Views or a conversation's sibling messages.
+        View tagView = root;
+        for (int level = 0; tagView != null && level < 4; level++) {
+            if (level > 0 && tagView.getTag() != null) {
+                queue.add(tagView.getTag());
+                depths.add(0);
+            }
+            try {
+                Object keyed = getField(tagView, "mKeyedTags");
+                if (keyed instanceof android.util.SparseArray) {
+                    android.util.SparseArray<?> tags = (android.util.SparseArray<?>) keyed;
+                    for (int i = 0; i < Math.min(tags.size(), 16); i++) {
+                        Object value = tags.valueAt(i);
+                        if (value != null) { queue.add(value); depths.add(0); }
+                    }
+                }
+            } catch (Throwable ignored) { }
+            ViewParent parent = tagView.getParent();
+            if (!(parent instanceof ViewGroup)) break;
+            ViewGroup group = (ViewGroup) parent;
+            String name = group.getClass().getName();
+            if (group.getChildCount() > 12 || name.contains("Recycler")
+                    || group instanceof android.widget.AdapterView) break;
+            tagView = group;
+        }
+        boolean awemeProbe = "com.ss.android.ugc.aweme".equals(pkg)
+                || "com.ss.android.ugc.aweme.lite".equals(pkg);
+        // OPPO's ComposeVisibleImageExtractHelper walks deeper than our old 4/240 budget.
+        // Douyin's RemoteImageView -> DraweeHolder -> ImageRequest chain is ~depth 2-4
+        // but the generic BFS visits lots of siblings first; only widen for that package.
+        int budget = awemeProbe ? 600 : 240;
+        int maxDepth = awemeProbe ? 8 : 4;
+        int ops = 0;
+        long probeStart = SystemClock.uptimeMillis();
+        long deadline = probeStart + 200L;
+        while (!queue.isEmpty() && budget > 0 && ops < 4096) {
+            if ((ops++ & 31) == 0 && SystemClock.uptimeMillis() > deadline) break;
             Object node = queue.poll();
             Integer depthBox = depths.poll();
             int depth = depthBox == null ? 0 : depthBox;
             if (node == null || seen.put(node, Boolean.TRUE) != null) {
                 continue;
             }
+            budget--;
             if (node instanceof File) {
                 String path = ((File) node).getAbsolutePath();
                 if (!hint.candidatePaths.contains(path) && hint.candidatePaths.size() < 16) {
@@ -8744,10 +9068,22 @@ public final class Bridge {
             }
             if (node instanceof String) {
                 String text = (String) node;
+                if (text.length() <= CaptureTiming.MAX_URL_STRING_LENGTH) {
+                    addAnimationUrlCandidate(hint, text, "string",
+                            CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                }
+                String emojiHash = CaptureTiming.weChatEmojiHash(text);
+                if (emojiHash != null && hint.hashes.size() < 8 && !hint.hashes.contains(emojiHash)) {
+                    hint.hashes.add(emojiHash);
+                }
                 if (text.length() <= 512) {
-                    if (hint.hashes.size() < 8 && text.length() == 32 && isHexHash(text)
-                            && !hint.hashes.contains(text)) {
-                        hint.hashes.add(text);
+                    String hash = CaptureTiming.imageSourceHash(text);
+                    if (hint.hashes.size() < 8 && hash != null && !hint.hashes.contains(hash)) {
+                        hint.hashes.add(hash);
+                    }
+                    if (text.startsWith("content://") && hint.candidateUris.size() < 8) {
+                        Uri uri = Uri.parse(text);
+                        if (!hint.candidateUris.contains(uri)) hint.candidateUris.add(uri);
                     }
                     if ((text.startsWith("/") || text.startsWith("file:"))
                             && hint.candidatePaths.size() < 16
@@ -8759,7 +9095,7 @@ public final class Bridge {
             }
             if (node instanceof byte[]) {
                 byte[] b = (byte[]) node;
-                if (b.length >= 32 && b.length <= 32 * 1024 * 1024 && isAnimatedHead(b)
+                if (b.length >= 32 && b.length <= 32 * 1024 * 1024 && hint.acceptsBytes(b)
                         && hint.candidateBytes.size() < 2) {
                     hint.candidateBytes.add(b);
                 }
@@ -8772,7 +9108,7 @@ public final class Bridge {
                 if (len >= 32 && hint.candidateBytes.size() < 2) {
                     byte[] copy = new byte[len];
                     buffer.get(copy);
-                    if (isAnimatedHead(copy)) {
+                    if (hint.acceptsBytes(copy)) {
                         hint.candidateBytes.add(copy);
                     }
                 }
@@ -8780,6 +9116,12 @@ public final class Bridge {
             }
             if (node instanceof Uri) {
                 String uriStr = node.toString();
+                if ("http".equals(((Uri) node).getScheme()) || "https".equals(((Uri) node).getScheme())) {
+                    addAnimationUrlCandidate(hint, uriStr, "uri",
+                            CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                }
+                if ("content".equals(((Uri) node).getScheme()) && hint.candidateUris.size() < 8
+                        && !hint.candidateUris.contains(node)) hint.candidateUris.add((Uri) node);
                 if (uriStr.startsWith("file:") && hint.candidatePaths.size() < 16
                         && !hint.candidatePaths.contains(uriStr)) {
                     hint.candidatePaths.add(uriStr);
@@ -8787,6 +9129,12 @@ public final class Bridge {
                 continue;
             }
             if (node instanceof java.net.URL) {
+                String webUrl = node.toString();
+                String protocol = ((java.net.URL) node).getProtocol();
+                if ("http".equals(protocol) || "https".equals(protocol)) {
+                    addAnimationUrlCandidate(hint, webUrl, "url",
+                            CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                }
                 String p = ((java.net.URL) node).getPath();
                 if (!TextUtils.isEmpty(p) && hint.candidatePaths.size() < 16
                         && !hint.candidatePaths.contains(p)) {
@@ -8794,11 +9142,23 @@ public final class Bridge {
                 }
                 continue;
             }
-            if (depth >= 3) {
+            if (depth >= maxDepth) {
                 continue;
             }
+            if (node instanceof Context || (node instanceof View && node != root)) continue;
+            if (node instanceof Map || node instanceof Iterable || node instanceof Object[]) {
+                for (Object value : CaptureTiming.imageMetadataValues(node, 16)) {
+                    if (value != null && queue.size() < 512) {
+                        queue.add(value);
+                        depths.add(depth + 1);
+                    }
+                }
+                continue;
+            }
+            if (node instanceof Context || (node instanceof View && node != root)) continue;
             Class<?> type = node.getClass();
             String typeName = type.getName();
+            boolean imageRequestNode = isFrescoImageRequestClass(typeName);
             if (typeName.startsWith("java.") || typeName.startsWith("android.graphics.Bitmap")) {
                 continue;
             }
@@ -8806,41 +9166,30 @@ public final class Bridge {
             for (Method method : plan.accessors) {
                 try {
                     Object value = method.invoke(node);
-                    if (value != null) {
-                        if (value instanceof byte[]) {
-                            byte[] b = (byte[]) value;
-                            if (b.length >= 32 && b.length <= 32 * 1024 * 1024 && isAnimatedHead(b)
-                                    && hint.candidateBytes.size() < 2) {
-                                hint.candidateBytes.add(b);
-                            }
-                        } else if (value instanceof java.nio.ByteBuffer) {
-                            java.nio.ByteBuffer buffer = ((java.nio.ByteBuffer) value).duplicate();
-                            buffer.position(0);
-                            int len = Math.min(buffer.remaining(), 32 * 1024 * 1024);
-                            if (len >= 32 && hint.candidateBytes.size() < 2) {
-                                byte[] copy = new byte[len];
-                                buffer.get(copy);
-                                if (isAnimatedHead(copy)) {
-                                    hint.candidateBytes.add(copy);
-                                }
-                            }
-                        } else if (value instanceof java.net.URL) {
-                            String p = ((java.net.URL) value).getPath();
-                            if (!TextUtils.isEmpty(p) && hint.candidatePaths.size() < 16
-                                    && !hint.candidatePaths.contains(p)) {
-                                hint.candidatePaths.add(p);
-                            }
-                        } else if (value instanceof String) {
-                            String s = (String) value;
-                            if ((s.startsWith("/") || s.startsWith("file:"))
-                                    && hint.candidatePaths.size() < 16
-                                    && !hint.candidatePaths.contains(s)) {
-                                hint.candidatePaths.add(s);
-                            }
-                        } else {
-                            queue.add(value);
-                            depths.add(depth + 1);
+                    String urlText = animationUrlText(value);
+                    if (urlText != null && urlText.length() <= CaptureTiming.MAX_URL_STRING_LENGTH) {
+                        int sourceScore = imageRequestNode && isFrescoSourceUriAccessor(method.getName())
+                                ? CaptureTiming.URL_SCORE_SOURCE_URI_METHOD
+                                : CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD;
+                        addAnimationUrlCandidate(hint, urlText,
+                                "getter." + method.getName(), sourceScore);
+                    } else if (value instanceof List || value instanceof Object[]) {
+                        addAnimationUrlCandidatesFromContainer(hint, value,
+                                "getter." + method.getName(),
+                                imageRequestNode ? CaptureTiming.URL_SCORE_IMAGE_REQUEST_COLLECTION
+                                        : CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                    }
+                    if (value instanceof byte[] && method.getName().toLowerCase(Locale.US).contains("md5")) {
+                        String hash = CaptureTiming.binaryImageHash((byte[]) value);
+                        if (hash != null && hint.hashes.size() < 8 && !hint.hashes.contains(hash)) {
+                            hint.hashes.add(hash);
                         }
+                    }
+                    if (value != null && queue.size() < 512) {
+                        // Route getter results through the same leaf handlers as fields:
+                        // getMd5() strings and content URIs must not disappear here.
+                        queue.add(value);
+                        depths.add(depth + 1);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -8848,7 +9197,23 @@ public final class Bridge {
             for (Field field : plan.fields) {
                 try {
                     Object value = field.get(node);
-                    if (value != null) {
+                    String urlText = animationUrlText(value);
+                    if (urlText != null && urlText.length() <= CaptureTiming.MAX_URL_STRING_LENGTH) {
+                        addAnimationUrlCandidate(hint, urlText, "field." + field.getName(),
+                                CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                    } else if (value instanceof List || value instanceof Object[]) {
+                        addAnimationUrlCandidatesFromContainer(hint, value,
+                                "field." + field.getName(),
+                                imageRequestNode ? CaptureTiming.URL_SCORE_IMAGE_REQUEST_COLLECTION
+                                        : CaptureTiming.URL_SCORE_ANIMATION_URL_FIELD);
+                    }
+                    if (value instanceof byte[] && field.getName().toLowerCase(Locale.US).contains("md5")) {
+                        String hash = CaptureTiming.binaryImageHash((byte[]) value);
+                        if (hash != null && hint.hashes.size() < 8 && !hint.hashes.contains(hash)) {
+                            hint.hashes.add(hash);
+                        }
+                    }
+                    if (value != null && queue.size() < 512) {
                         queue.add(value);
                         depths.add(depth + 1);
                     }
@@ -8856,22 +9221,77 @@ public final class Bridge {
                 }
             }
         }
+        PortalLog.i(TAG, "sticker-source-v2 pkg=" + pkg + " view=" + root.getClass().getName()
+                + " nodes=" + seen.size() + " pending=" + queue.size()
+                + " ops=" + ops + " took=" + (SystemClock.uptimeMillis() - probeStart) + "ms"
+                + " paths=" + hint.candidatePaths.size() + " uris=" + hint.candidateUris.size()
+                + " web=" + hint.candidateUrls.size()
+                + " bytes=" + hint.candidateBytes.size() + " hashes=" + hint.hashes.size());
+        if (!hint.candidateUrls.isEmpty()) {
+            for (AnimatedUrlCandidate candidate : hint.candidateUrls) {
+                PortalLog.i(TAG, "sticker-source-url score=" + candidate.mScore
+                        + " url=" + candidate.mUrl + " via=" + candidate.mPath);
+            }
+        }
         return hint.isEmpty() ? null : hint;
     }
 
-    private static AnimatedProbeHint takeAnimatedHint(int hintId) {
+    private static AnimatedProbeSeed takeAnimatedSeed(int hintId) {
         if (hintId <= 0) return null;
-        synchronized (sPendingAnimatedHints) {
-            return sPendingAnimatedHints.get(hintId);
+        synchronized (sPendingAnimatedSeeds) {
+            return sPendingAnimatedSeeds.remove(hintId);
         }
     }
 
     private static String sniffAnimatedBytesMime(byte[] head) {
+        if (CaptureTiming.isAnimatedHeifSequenceHead(head)) {
+            return "image/heif";
+        }
         if (head != null && head.length >= 12 && head[0] == 0x52 && head[1] == 0x49
                 && head[2] == 0x46 && head[3] == 0x46) {
             return "image/webp";
         }
         return "image/gif";
+    }
+
+    /** Only consider encoded sources linked to this touched QQ image; never scan other chats. */
+    private static ResolvedAnimation resolveQqStillImage(AnimatedProbeHint hint) {
+        if (!hint.includeStillImages()) return null;
+        ResolvedAnimation best = null;
+        long bestPixels = 0, bestBytes = 0;
+        for (String path : hint.candidatePaths) {
+            File file = fileFromString(path);
+            if (file == null || !file.isFile()) continue;
+            byte[] head = readHeadFile(file);
+            String mime = head == null ? null : CaptureTiming.detectImageMimeFromMagic(head, head.length);
+            if (mime == null || isAnimatedHead(head)) continue;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            long pixels = (long) bounds.outWidth * bounds.outHeight;
+            if (CaptureTiming.preferEncodedImage(bounds.outWidth, bounds.outHeight,
+                    file.length(), bestPixels, bestBytes)) {
+                best = new ResolvedAnimation(file, null, mime);
+                bestPixels = pixels;
+                bestBytes = file.length();
+            }
+        }
+        for (byte[] bytes : hint.candidateBytes) {
+            String mime = CaptureTiming.detectImageMimeFromMagic(bytes, bytes.length);
+            if (mime == null || isAnimatedHead(bytes)) continue;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            if (CaptureTiming.preferEncodedImage(bounds.outWidth, bounds.outHeight,
+                    bytes.length, bestPixels, bestBytes)) {
+                best = new ResolvedAnimation(null, bytes, mime);
+                bestPixels = (long) bounds.outWidth * bounds.outHeight;
+                bestBytes = bytes.length;
+            }
+        }
+        if (best != null) PortalLog.i(TAG, "QQ encoded image source pixels=" + bestPixels
+                + " bytes=" + bestBytes + " mime=" + best.mime);
+        return best;
     }
 
     private static ResolvedAnimation resolveAnimatedHintOnBg(Context ctx, AnimatedProbeHint hint) {
@@ -8887,6 +9307,30 @@ public final class Bridge {
                 if (isAnimatedFile(candidate)) {
                     String mime = sniffAnimatedBytesMime(readHeadFile(candidate));
                     return new ResolvedAnimation(candidate, null, mime);
+                }
+            }
+            // Providers can hold the encoded GIF while the view only has a Bitmap.
+            if (ctx != null) {
+                for (Uri uri : hint.candidateUris) {
+                    try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r")) {
+                        if (pfd == null || !isAnimatedDescriptor(pfd)) continue;
+                        try (InputStream in = new FileInputStream(pfd.getFileDescriptor());
+                             ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                            byte[] buffer = new byte[65536];
+                            int count;
+                            boolean tooLarge = false;
+                            while ((count = in.read(buffer)) != -1) {
+                                if (bytes.size() + (long) count > 32L * 1024 * 1024) {
+                                    tooLarge = true;
+                                    break;
+                                }
+                                bytes.write(buffer, 0, count);
+                            }
+                            byte[] data = tooLarge ? null : bytes.toByteArray();
+                            if (isAnimatedHead(data)) return new ResolvedAnimation(
+                                    null, data, sniffAnimatedBytesMime(data));
+                        }
+                    } catch (Throwable ignored) { }
                 }
             }
             if (ctx != null && !hint.hashes.isEmpty()) {
@@ -8905,10 +9349,176 @@ public final class Bridge {
                     return new ResolvedAnimation(resolved, null, mime);
                 }
             }
+            // Last resort: OPPO-style animationUrl candidates. These are only hints; a URL
+            // is accepted after the staging worker downloads it and its magic bytes pass
+            // isAnimatedHead (never announce a URL merely because its score is high).
+            if (!hint.candidateUrls.isEmpty()) {
+                ArrayList<AnimatedUrlCandidate> ordered = new ArrayList<>(hint.candidateUrls);
+                Collections.sort(ordered, new java.util.Comparator<AnimatedUrlCandidate>() {
+                    @Override
+                    public int compare(AnimatedUrlCandidate a, AnimatedUrlCandidate b) {
+                        return Integer.compare(b.mScore, a.mScore);
+                    }
+                });
+                int attempts = 0;
+                long urlStart = SystemClock.uptimeMillis();
+                for (AnimatedUrlCandidate candidate : ordered) {
+                    if (attempts >= 3 || SystemClock.uptimeMillis() - urlStart > 5000L) break;
+                    attempts++;
+                    PortalLog.i(TAG, "animated-url try score=" + candidate.mScore
+                            + " via=" + candidate.mPath + " url=" + candidate.mUrl);
+                    ResolvedAnimation fromUrl = resolveAnimatedUrl(candidate.mUrl);
+                    if (fromUrl != null) return fromUrl;
+                }
+                PortalLog.i(TAG, "animated-url attempts=" + attempts
+                        + " candidates=" + ordered.size());
+            }
+            // Only after every animated path (bytes, paths, URIs, hashes, geometry)
+            // has had its chance: otherwise a static thumbnail candidate would
+            // pre-empt the real animated original.
+            ResolvedAnimation still = resolveQqStillImage(hint);
+            if (still != null) return still;
         } catch (Throwable throwable) {
-            Log.w(TAG, "resolveAnimatedHintOnBg failed", throwable);
+            PortalLog.w(TAG, "resolveAnimatedHintOnBg failed", throwable);
         }
         return null;
+    }
+
+    private static ResolvedAnimation resolveAnimatedUrl(String url) {
+        if (url == null || url.length() > 2048) return null;
+        java.net.HttpURLConnection conn = null;
+        try {
+            java.net.URL parsed = new java.net.URL(url);
+            if (!"http".equals(parsed.getProtocol()) && !"https".equals(parsed.getProtocol())) return null;
+            conn = (java.net.HttpURLConnection) parsed.openConnection();
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(2000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            conn.setRequestProperty("Accept", "image/*,*/*;q=0.5");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            if (conn.getContentLengthLong() > 32L * 1024 * 1024) return null;
+            try (InputStream in = conn.getInputStream();
+                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[65536];
+                int count;
+                long total = 0;
+                while ((count = in.read(buffer)) != -1) {
+                    total += count;
+                    if (total > 32L * 1024 * 1024) return null;
+                    bytes.write(buffer, 0, count);
+                }
+                byte[] data = bytes.toByteArray();
+                if (isAnimatedHead(data)) return new ResolvedAnimation(null, data, sniffAnimatedBytesMime(data));
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    /**
+     * Xiaomi Gallery does not animate HEIF image-sequence files (SkHeifDecoder only draws
+     * the first frame), even though Android ImageDecoder reports animated=true. Convert
+     * the 13-44 decoded frames to a normal GIF89a so the 保存 target shows motion.
+     */
+    private static ResolvedAnimation convertHeifSequenceToGif(Context ctx, ResolvedAnimation res) {
+        if (res == null || res.mime == null || !"image/heif".equalsIgnoreCase(res.mime)) return res;
+        try {
+            byte[] data = res.bytes;
+            if (data == null && res.file != null) {
+                try (InputStream in = new FileInputStream(res.file);
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    data = out.toByteArray();
+                }
+            }
+            byte[] gif = heifSequenceToGif(ctx, data);
+            if (gif != null) {
+                PortalLog.i(TAG, "heif->gif frames converted bytes=" + gif.length);
+                return new ResolvedAnimation(null, gif, "image/gif");
+            }
+        } catch (Throwable throwable) {
+            PortalLog.w(TAG, "convertHeifSequenceToGif failed", throwable);
+        }
+        return res;
+    }
+
+    /** In-memory MediaDataSource: avoids the 3s/call binder trip of setDataSource(ctx,Uri). */
+    private static final class ByteArrayMediaDataSource extends android.media.MediaDataSource {
+        final byte[] data;
+        ByteArrayMediaDataSource(byte[] data) { this.data = data; }
+        @Override public int readAt(long position, byte[] buffer, int offset, int size) {
+            if (position < 0 || position >= data.length) return -1;
+            int n = (int) Math.min(size, data.length - position);
+            System.arraycopy(data, (int) position, buffer, offset, n);
+            return n;
+        }
+        @Override public long getSize() { return data.length; }
+        @Override public void close() { }
+    }
+
+    /**
+     * Decode HEIF sequence frames with ONE bulk getFramesAtIndex call (63ms for 13
+     * 240x240 frames in the on-device probe). Do NOT loop getFrameAtIndex: that is
+     * ~3.2s per call here (MediaMetadataRetriever binder), and setDataSource(ctx,uri)
+     * costs seconds per metadata call as well; MediaDataSource avoids both.
+     */
+    private static byte[] heifSequenceToGif(Context ctx, byte[] heif) {
+        if (heif == null || heif.length < 64) return null;
+        android.media.MediaMetadataRetriever mmr = null;
+        List<Bitmap> list = null;
+        try {
+            mmr = new android.media.MediaMetadataRetriever();
+            mmr.setDataSource(new ByteArrayMediaDataSource(heif));
+            int count = 0;
+            try { count = Integer.parseInt(mmr.extractMetadata(
+                    android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)); }
+            catch (Throwable ignored) {}
+            if (count <= 1 || count > 120) return null;
+            android.media.MediaMetadataRetriever.BitmapParams params =
+                    new android.media.MediaMetadataRetriever.BitmapParams();
+            params.setPreferredConfig(Bitmap.Config.ARGB_8888);
+            long t0 = SystemClock.uptimeMillis();
+            try { list = mmr.getFramesAtIndex(0, count, params); } catch (Throwable ignored) {}
+            if (list == null || list.size() <= 1) return null;
+            int got = list.size();
+            Bitmap first = list.get(0);
+            int width = first.getWidth(), height = first.getHeight();
+            if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null;
+            if ((long) width * height * got > 64L * 1024 * 1024) return null;
+            int[][] frames = new int[got][];
+            for (int i = 0; i < got; i++) {
+                Bitmap b = list.get(i);
+                if (b == null || b.getWidth() != width || b.getHeight() != height) return null;
+                int[] px = new int[width * height];
+                b.getPixels(px, 0, width, 0, 0, width, height);
+                frames[i] = px;
+            }
+            int delayCs = 8;
+            try {
+                int durMs = Integer.parseInt(mmr.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_DURATION));
+                if (durMs > 0) delayCs = Math.max(2, Math.round(durMs / (float) got / 10f));
+            } catch (Throwable ignored) {}
+            byte[] gif = AnimatedGifWriter.encode(frames, width, height, delayCs);
+            PortalLog.i(TAG, "heifSequenceToGif frames=" + got + " " + width + "x" + height
+                    + " delayCs=" + delayCs + " ms=" + (SystemClock.uptimeMillis() - t0)
+                    + " bytes=" + (gif == null ? 0 : gif.length));
+            return gif;
+        } catch (Throwable throwable) {
+            PortalLog.w(TAG, "heifSequenceToGif failed", throwable);
+            return null;
+        } finally {
+            if (list != null) {
+                for (Bitmap b : list) { try { if (b != null && !b.isRecycled()) b.recycle(); } catch (Throwable ignored) {} }
+            }
+            if (mmr != null) { try { mmr.release(); } catch (Throwable ignored) {} }
+        }
     }
 
     /**
@@ -8951,10 +9561,10 @@ public final class Bridge {
                 } catch (Throwable ignored) {
                 }
             }
-            Log.i(TAG, "bytesToTempFile " + out + " " + data.length + " bytes");
+            PortalLog.i(TAG, "bytesToTempFile " + out + " " + data.length + " bytes");
             return out;
         } catch (Throwable throwable) {
-            Log.w(TAG, "bytesToTempFile failed", throwable);
+            PortalLog.w(TAG, "bytesToTempFile failed", throwable);
             return null;
         }
     }
@@ -8987,7 +9597,7 @@ public final class Bridge {
                     break;
                 }
             }
-            Log.i(TAG, "drawable api: " + drawable.getClass().getName() + " :: " + builder);
+            PortalLog.i(TAG, "drawable api: " + drawable.getClass().getName() + " :: " + builder);
         } catch (Throwable ignored) {
         }
     }
@@ -9149,6 +9759,16 @@ public final class Bridge {
      * store stickers as <container>/<hash> with no extension, and we run inside the app
      * process, so those directories are readable here.
      */
+    private static java.io.File findEmojiHashFile(File directory, String hash) {
+        for (String name : new String[]{hash.toLowerCase(Locale.US), hash.toUpperCase(Locale.US)}) {
+            for (String suffix : new String[]{"", ".gif", ".webp"}) {
+                File candidate = new File(directory, name + suffix);
+                if (isAnimatedFile(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
     private static java.io.File resolveEmojiByHash(Context ctx, String hash) {
         if (ctx == null || !isHexHash(hash)) {
             return null;
@@ -9169,14 +9789,10 @@ public final class Bridge {
                         if (!emoji.isDirectory()) {
                             continue;
                         }
-                        java.io.File candidate = new java.io.File(emoji, hash);
-                        if (isAnimatedFile(candidate)) {
-                            return candidate;
-                        }
-                        candidate = new java.io.File(new java.io.File(emoji, "decrypt"), hash);
-                        if (isAnimatedFile(candidate)) {
-                            return candidate;
-                        }
+                        java.io.File candidate = findEmojiHashFile(emoji, hash);
+                        if (candidate != null) return candidate;
+                        candidate = findEmojiHashFile(new java.io.File(emoji, "decrypt"), hash);
+                        if (candidate != null) return candidate;
                     }
                 }
             } else if ("com.tencent.mobileqq".equals(pkg)) {
@@ -9190,47 +9806,42 @@ public final class Bridge {
                         if (pack == null || !pack.isDirectory()) {
                             continue;
                         }
-                        java.io.File candidate = new java.io.File(pack, hash);
-                        if (isAnimatedFile(candidate)) {
-                            return candidate;
-                        }
+                        java.io.File candidate = findEmojiHashFile(pack, hash);
+                        if (candidate != null) return candidate;
                     }
                 }
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "resolveEmojiByHash failed", throwable);
+            PortalLog.w(TAG, "resolveEmojiByHash failed", throwable);
         }
-        Log.i(TAG, "resolveEmojiByHash miss " + hash
+        PortalLog.i(TAG, "resolveEmojiByHash miss " + hash
                 + " in " + (SystemClock.uptimeMillis() - start) + "ms");
         return null;
     }
 
     private static void attachAnimatedSource(View view, Bundle result) {
         try {
-            if (view == null || result == null) {
+            if (view == null || result == null || result.getInt("animatedHintId", 0) > 0
+                    || result.getBoolean("animatedProbeAttempted", false)) {
                 return;
             }
-            if (!TextUtils.isEmpty(result.getString("fileName"))) {
+            if (!needsAnimatedProbe(view, result)) {
                 return;
             }
-            if (!shouldProbeAnimated(view)) {
+            AnimatedProbeSeed seed = captureAnimatedProbeSeed(view);
+            if (seed == null) {
                 return;
             }
-            AnimatedProbeHint hint = collectAnimatedProbeHint(view);
-            if (hint == null) {
-                return;
-            }
+            result.putBoolean("animatedProbeAttempted", true);
             int hintId = sAnimatedHintSeq.incrementAndGet();
-            synchronized (sPendingAnimatedHints) {
-                sPendingAnimatedHints.put(hintId, hint);
+            synchronized (sPendingAnimatedSeeds) {
+                sPendingAnimatedSeeds.put(hintId, seed);
             }
             result.putInt("animatedHintId", hintId);
-            Log.d(TAG, "attachAnimatedSource queued hintId=" + hintId
-                    + " paths=" + hint.candidatePaths.size()
-                    + " bytes=" + hint.candidateBytes.size()
-                    + " hashes=" + hint.hashes.size());
+            PortalLog.i(TAG, "attachAnimatedSource queued seed hintId=" + hintId
+                    + " view=" + view.getClass().getName());
         } catch (Throwable throwable) {
-            Log.w(TAG, "attachAnimatedSource failed", throwable);
+            PortalLog.w(TAG, "attachAnimatedSource failed", throwable);
         }
     }
 
@@ -9255,7 +9866,7 @@ public final class Bridge {
                     firstChunk = false;
                     if (isMangledGif(buffer, count)) {
                         repairMangledGif(buffer, count);
-                        Log.i(TAG, "repaired mangled GIF header for " + name);
+                        PortalLog.i(TAG, "repaired mangled GIF header for " + name);
                         if (outSniffedMime != null) {
                             outSniffedMime[0] = "image/gif";
                         }
@@ -9266,14 +9877,14 @@ public final class Bridge {
                 out.write(buffer, 0, count);
                 total += count;
                 if (total > 128L * 1024 * 1024) {
-                    Log.w(TAG, "staged stream too large, aborting: " + name);
+                    PortalLog.w(TAG, "staged stream too large, aborting: " + name);
                     return false;
                 }
             }
             out.flush();
             return total > 0;
         } catch (Throwable throwable) {
-            Log.w(TAG, "copyStreamWithGifRepair failed for " + name, throwable);
+            PortalLog.w(TAG, "copyStreamWithGifRepair failed for " + name, throwable);
             return false;
         }
     }
@@ -9299,7 +9910,7 @@ public final class Bridge {
             return;
         }
         try {
-            Uri.Builder b = Uri.parse(SYSUI_INCOMING_PREFIX + "__commit__").buildUpon()
+            Uri.Builder b = Uri.parse(systemUiIncomingPrefix() + "__commit__").buildUpon()
                     .appendQueryParameter("name", cacheName)
                     .appendQueryParameter("ok", ok ? "1" : "0");
             if (!TextUtils.isEmpty(resolvedMime)) {
@@ -9310,7 +9921,7 @@ public final class Bridge {
                 // Triggers atomic .hp_part rename or failure wakeup in SystemUI.
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "commitStaging failed for " + cacheName, throwable);
+            PortalLog.w(TAG, "commitStaging failed for " + cacheName, throwable);
         }
     }
 
@@ -9352,12 +9963,12 @@ public final class Bridge {
         if (appContext == null) {
             appContext = context;
         }
-        AnimatedProbeHint animHint = takeAnimatedHint(animatedHintId);
+        final AnimatedProbeSeed animSeed = takeAnimatedSeed(animatedHintId);
+        // A live seed is a cheap optimistic hint; the staging worker still verifies
+        // the actual MIME via finalMime after it expands the seed.
         boolean likelyAnimated = animatedOriginal
                 || !TextUtils.isEmpty(animatedPath)
-                || (animHint != null && (!animHint.candidateBytes.isEmpty()
-                        || !animHint.candidatePaths.isEmpty()
-                        || !animHint.hashes.isEmpty()));
+                || animSeed != null;
         String defaultExt = ".bin";
         String tentativeMime = sourceMime;
         if (likelyAnimated) {
@@ -9365,9 +9976,8 @@ public final class Bridge {
             tentativeMime = "image/gif";
         } else if (dragBitmap != null && (filePfd == null || preferPngForGif)
                 && (externalUri == null || isPortalUri(externalUri))) {
-            boolean hasAlpha = dragBitmap.hasAlpha();
-            defaultExt = hasAlpha ? ".png" : ".jpg";
-            tentativeMime = hasAlpha ? "image/png" : "image/jpeg";
+            defaultExt = ".png";
+            tentativeMime = "image/png";
         } else if (filePfd != null && (TextUtils.isEmpty(tentativeMime)
                 || "application/octet-stream".equals(tentativeMime))) {
             String sniffedHead = sniffMimeByMagic(filePfd);
@@ -9389,14 +9999,14 @@ public final class Bridge {
         if (TextUtils.isEmpty(tentativeMime)) {
             tentativeMime = mimeForStagedFile(name, "application/octet-stream");
         }
-        final Uri cleanUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(name));
+        final Uri cleanUri = Uri.parse(systemUiIncomingPrefix() + Uri.encode(name));
         final Uri writeUri = cleanUri.buildUpon().appendQueryParameter("staging", "1").build();
         ParcelFileDescriptor dup = null;
         if (filePfd != null) {
             try {
                 dup = filePfd.dup();
             } catch (Throwable throwable) {
-                Log.w(TAG, "scheduleAsyncStaging dup failed", throwable);
+                PortalLog.w(TAG, "scheduleAsyncStaging dup failed", throwable);
             }
         }
         final ParcelFileDescriptor workerPfd = dup;
@@ -9408,6 +10018,17 @@ public final class Bridge {
             payload.putString("stagedImageUri", cleanUri.toString());
         }
         sStagingExecutor.execute(() -> {
+            AnimatedProbeHint animHint = null;
+            if (animSeed != null) {
+                try {
+                    Trace.beginSection("HyperPortal.animatedProbe");
+                    animHint = expandAnimatedProbeHint(animSeed);
+                } catch (Throwable throwable) {
+                    PortalLog.w(TAG, "expandAnimatedProbeHint failed", throwable);
+                } finally {
+                    Trace.endSection();
+                }
+            }
             boolean ok = false;
             String finalMime = initialMime;
             OutputStream output = null;
@@ -9417,7 +10038,54 @@ public final class Bridge {
                     try (OutputStream out = output) {
                         output = null;
                         String[] sniffed = new String[1];
-                        if (externalUri != null && !isPortalUri(externalUri)) {
+                        // Resolve GIF originals for both apps before a thumbnail PFD
+                        // or URI can succeed and bypass the animation lookup entirely.
+                        if (!ok && animHint != null && !animatedOriginal) {
+                            ResolvedAnimation res = resolveAnimatedHintOnBg(workerCtx, animHint);
+                            if (res != null) res = convertHeifSequenceToGif(workerCtx, res);
+                            if (res != null && workerPfd != null && animHint.includeStillImages()
+                                    && !"image/gif".equals(res.mime) && !"image/webp".equals(res.mime)) {
+                                BitmapFactory.Options existing = new BitmapFactory.Options();
+                                existing.inJustDecodeBounds = true;
+                                BitmapFactory.Options selected = new BitmapFactory.Options();
+                                selected.inJustDecodeBounds = true;
+                                try {
+                                    BitmapFactory.decodeFileDescriptor(workerPfd.getFileDescriptor(), null, existing);
+                                    if (res.file != null) BitmapFactory.decodeFile(res.file.getAbsolutePath(), selected);
+                                    else BitmapFactory.decodeByteArray(res.bytes, 0, res.bytes.length, selected);
+                                    long selectedBytes = res.file != null ? res.file.length() : res.bytes.length;
+                                    if (!CaptureTiming.preferEncodedImage(selected.outWidth, selected.outHeight,
+                                            selectedBytes, (long) existing.outWidth * existing.outHeight,
+                                            workerPfd.getStatSize())) res = null;
+                                } catch (Throwable ignored) { }
+                            }
+                            if (res != null) {
+                                PortalLog.i(TAG, "encoded source selected mime=" + res.mime
+                                        + " bytes=" + (res.file != null ? res.file.length()
+                                        : (res.bytes != null ? res.bytes.length : 0)));
+                                if (res.bytes != null && res.bytes.length > 0) {
+                                    byte[] bytesToWrite = res.bytes;
+                                    if (isMangledGif(bytesToWrite, bytesToWrite.length)) {
+                                        bytesToWrite = bytesToWrite.clone();
+                                        repairMangledGif(bytesToWrite, bytesToWrite.length);
+                                    }
+                                    out.write(bytesToWrite);
+                                    out.flush();
+                                    ok = true;
+                                    finalMime = !TextUtils.isEmpty(res.mime) ? res.mime : "image/gif";
+                                } else if (res.file != null) {
+                                    try (InputStream in = new FileInputStream(res.file)) {
+                                        ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
+                                        if (ok) {
+                                            finalMime = sniffed[0] != null ? sniffed[0]
+                                                    : (!TextUtils.isEmpty(res.mime) ? res.mime : "image/gif");
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok && externalUri != null && !isPortalUri(externalUri)) {
                             try (ParcelFileDescriptor extPfd =
                                          workerCtx.getContentResolver().openFileDescriptor(externalUri, "r")) {
                                 if (extPfd != null && extPfd.getStatSize() != 0) {
@@ -9460,40 +10128,12 @@ public final class Bridge {
                             } catch (Throwable ignored) {
                             }
                         }
-                        if (!ok && animHint != null) {
-                            ResolvedAnimation res = resolveAnimatedHintOnBg(workerCtx, animHint);
-                            if (res != null) {
-                                if (res.bytes != null && res.bytes.length > 0) {
-                                    byte[] bytesToWrite = res.bytes;
-                                    if (isMangledGif(bytesToWrite, bytesToWrite.length)) {
-                                        bytesToWrite = bytesToWrite.clone();
-                                        repairMangledGif(bytesToWrite, bytesToWrite.length);
-                                    }
-                                    out.write(bytesToWrite);
-                                    out.flush();
-                                    ok = true;
-                                    finalMime = !TextUtils.isEmpty(res.mime) ? res.mime : "image/gif";
-                                } else if (res.file != null) {
-                                    try (InputStream in = new FileInputStream(res.file)) {
-                                        ok = copyStreamWithGifRepair(in, out, workerName, sniffed);
-                                        if (ok) {
-                                            finalMime = sniffed[0] != null ? sniffed[0]
-                                                    : (!TextUtils.isEmpty(res.mime) ? res.mime : "image/gif");
-                                        }
-                                    } catch (Throwable ignored) {
-                                    }
-                                }
-                            }
-                        }
                         if (!ok && dragBitmap != null && !dragBitmap.isRecycled()) {
-                            boolean hasAlpha = dragBitmap.hasAlpha();
-                            if (hasAlpha) {
-                                ok = dragBitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-                                finalMime = "image/png";
-                            } else {
-                                ok = dragBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out);
-                                finalMime = "image/jpeg";
-                            }
+                            // Keep decoded pixels lossless when no encoded source is available.
+                            ok = dragBitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                            finalMime = "image/png";
+                            PortalLog.w(TAG, "Staging decoded image fallback "
+                                    + dragBitmap.getWidth() + "x" + dragBitmap.getHeight());
                             out.flush();
                         }
                         if (!ok && workerPfd != null) {
@@ -9508,7 +10148,7 @@ public final class Bridge {
                     }
                 }
             } catch (Throwable throwable) {
-                Log.w(TAG, "async staging failed for " + workerName, throwable);
+                PortalLog.w(TAG, "async staging failed for " + workerName, throwable);
                 ok = false;
             } finally {
                 if (output != null) {
@@ -9525,7 +10165,7 @@ public final class Bridge {
                 }
             }
             commitStaging(workerCtx, workerName, ok, finalMime);
-            Log.i(TAG, "async stage finished name=" + workerName + " ok=" + ok + " mime=" + finalMime);
+            PortalLog.i(TAG, "async stage finished name=" + workerName + " ok=" + ok + " mime=" + finalMime);
         });
         return new StagedRef(name, cleanUri, tentativeMime);
     }
@@ -9539,7 +10179,7 @@ public final class Bridge {
             } catch (SecurityException sec) {
                 requestSystemUiGrant(context);
             } catch (Throwable t) {
-                Log.w(TAG, "openSystemUiOutput failed attempt " + (attempt + 1), t);
+                PortalLog.w(TAG, "openSystemUiOutput failed attempt " + (attempt + 1), t);
             }
             try {
                 Thread.sleep(40);
@@ -9596,7 +10236,7 @@ public final class Bridge {
             name = name + suffix;
         }
         name = name.replaceAll("[/\\\\\\x00-\\x1f]", "_");
-        Uri target = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(name));
+        Uri target = Uri.parse(systemUiIncomingPrefix() + Uri.encode(name));
         try {
             if (pfd.getFileDescriptor() != null && pfd.getFileDescriptor().valid()) {
                 try {
@@ -9608,7 +10248,7 @@ public final class Bridge {
         }
         OutputStream output = openSystemUiOutput(context, target);
         if (output == null) {
-            Log.w(TAG, "copyPfdToPortal: SystemUI provider unavailable for " + name);
+            PortalLog.w(TAG, "copyPfdToPortal: SystemUI provider unavailable for " + name);
             return null;
         }
         try (OutputStream out = output;
@@ -9624,30 +10264,30 @@ public final class Bridge {
                     // them until the six header bytes are restored.
                     if (isMangledGif(buffer, count)) {
                         repairMangledGif(buffer, count);
-                        Log.i(TAG, "copyPfdToPortal repaired mangled GIF header for " + name);
+                        PortalLog.i(TAG, "copyPfdToPortal repaired mangled GIF header for " + name);
                     }
                 }
                 out.write(buffer, 0, count);
                 total += count;
                 if (total > 128L * 1024 * 1024) {
-                    Log.w(TAG, "copyPfdToPortal too large, aborting");
+                    PortalLog.w(TAG, "copyPfdToPortal too large, aborting");
                     context.getContentResolver().delete(target, null, null);
                     return null;
                 }
             }
             out.flush();
             if (total <= 0) {
-                Log.w(TAG, "copyPfdToPortal read 0 bytes, deleting empty target and falling back");
+                PortalLog.w(TAG, "copyPfdToPortal read 0 bytes, deleting empty target and falling back");
                 context.getContentResolver().delete(target, null, null);
                 return null;
             }
             if (payload != null) {
                 payload.putString("stagedImageUri", target.toString());
             }
-            Log.i(TAG, "copyPfdToPortal " + name + " " + total + " bytes -> " + target);
+            PortalLog.i(TAG, "copyPfdToPortal " + name + " " + total + " bytes -> " + target);
             return name;
         } catch (Throwable throwable) {
-            Log.w(TAG, "copyPfdToPortal failed", throwable);
+            PortalLog.w(TAG, "copyPfdToPortal failed", throwable);
             try {
                 context.getContentResolver().delete(target, null, null);
             } catch (Throwable ignored) {
@@ -9659,7 +10299,8 @@ public final class Bridge {
     /** True when the URI is already served by SystemUI's staging provider. */
     private static boolean isPortalUri(Uri uri) {
         if (uri == null || !"content".equals(uri.getScheme())) return false;
-        return SYSUI_PROVIDER_AUTHORITY.equals(uri.getAuthority());
+        return SYSUI_PROVIDER_AUTHORITY.equals(uri.getAuthority())
+                || ("0@" + SYSUI_PROVIDER_AUTHORITY).equals(uri.getAuthority());
     }
 
     private static String queryDisplayName(Context context, Uri uri) {
@@ -9694,7 +10335,7 @@ public final class Bridge {
         }
         try (ParcelFileDescriptor pfd = context.getContentResolver().openFileDescriptor(uri, "r")) {
             if (pfd == null) {
-                Log.w(TAG, "copyUriToPortal no fd for " + uri);
+                PortalLog.w(TAG, "copyUriToPortal no fd for " + uri);
                 return null;
             }
             Bundle meta = new Bundle(payload == null ? Bundle.EMPTY : payload);
@@ -9715,10 +10356,10 @@ public final class Bridge {
                 }
             }
             String staged = copyPfdToPortal(context, pfd, meta);
-            Log.i(TAG, "copyUriToPortal " + uri + " -> " + staged + " mime=" + mime);
+            PortalLog.i(TAG, "copyUriToPortal " + uri + " -> " + staged + " mime=" + mime);
             return staged;
         } catch (Throwable throwable) {
-            Log.w(TAG, "copyUriToPortal failed for " + uri, throwable);
+            PortalLog.w(TAG, "copyUriToPortal failed for " + uri, throwable);
             return null;
         }
     }
@@ -9728,7 +10369,7 @@ public final class Bridge {
         boolean hasAlpha = bitmap.hasAlpha();
         String ext = hasAlpha ? ".png" : ".jpg";
         String name = "drag_" + SystemClock.uptimeMillis() + ext;
-        Uri target = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(name));
+        Uri target = Uri.parse(systemUiIncomingPrefix() + Uri.encode(name));
         OutputStream output = openSystemUiOutput(context, target);
         if (output == null) return null;
         try (OutputStream os = output) {
@@ -9738,10 +10379,10 @@ public final class Bridge {
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 95, os);
             }
             os.flush();
-            Log.i(TAG, "copyBitmapToPortal " + name + " " + bitmap.getWidth() + "x" + bitmap.getHeight() + " -> " + target);
+            PortalLog.i(TAG, "copyBitmapToPortal " + name + " " + bitmap.getWidth() + "x" + bitmap.getHeight() + " -> " + target);
             return name;
         } catch (Throwable t) {
-            Log.w(TAG, "copyBitmapToPortal failed", t);
+            PortalLog.w(TAG, "copyBitmapToPortal failed", t);
             return null;
         }
     }
@@ -9848,7 +10489,7 @@ public final class Bridge {
             result.name = name;
             return result;
         } catch (Throwable throwable) {
-            Log.w(TAG, "encodePfd failed", throwable);
+            PortalLog.w(TAG, "encodePfd failed", throwable);
             return null;
         }
     }
@@ -9893,7 +10534,7 @@ public final class Bridge {
         if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {
             end--;
         }
-        Log.w(TAG, "truncated oversized text from " + text.length() + " to " + end + " chars");
+        PortalLog.w(TAG, "truncated oversized text from " + text.length() + " to " + end + " chars");
         return text.substring(0, end);
     }
 
@@ -9966,7 +10607,7 @@ public final class Bridge {
         if (size >= 0 && size <= maxBytes) {
             return size;
         }
-        Log.w(TAG, "ACTION_SHOW parcel over budget (" + size + "B > " + maxBytes + "B), stripping preview");
+        PortalLog.w(TAG, "ACTION_SHOW parcel over budget (" + size + "B > " + maxBytes + "B), stripping preview");
         broadcast.removeExtra("viewBitmapBytes");
         broadcast.removeExtra("viewBitmap");
         size = measureIntentParcelSize(broadcast);
@@ -9995,7 +10636,7 @@ public final class Bridge {
                 return size;
             }
         }
-        Log.e(TAG, "ACTION_SHOW parcel still exceeds budget (" + size + "B), dropping broadcast");
+        PortalLog.e(TAG, "ACTION_SHOW parcel still exceeds budget (" + size + "B), dropping broadcast");
         return -1;
     }
 
@@ -10035,7 +10676,7 @@ public final class Bridge {
     private static void forwardToPortal(Bundle payload, Object content, boolean prepareDrag) {
         Context context = currentContext();
         if (context == null) {
-            Log.w(TAG, "forward skipped: no context");
+            PortalLog.w(TAG, "forward skipped: no context");
             return;
         }
         String text = truncateTextForBroadcast(payload.getString("viewContent"), MAX_SHOW_TEXT_CHARS);
@@ -10092,15 +10733,15 @@ public final class Bridge {
         boolean animatedOriginal = filePfd instanceof ParcelFileDescriptor
                 && isAnimatedDescriptor((ParcelFileDescriptor) filePfd);
         if (animatedOriginal) {
-            imageMimeType = "image/gif";
-            Log.i(TAG, "animated source detected, forwarding original bytes"
+            imageMimeType = sniffMimeByMagic((ParcelFileDescriptor) filePfd);
+            PortalLog.i(TAG, "animated source detected, forwarding original bytes"
                     + " (was mime=" + lowerSourceMime + ")");
         }
         boolean stagingPending = false;
         boolean preferPngForGif = sourceIsGif && dragBitmap != null && !animatedOriginal;
         if (prepareDrag) {
             if (sDragStartedGeneration == sGestureGeneration) {
-                Log.i(TAG, "forwardToPortal(prepareDrag=true) skipped: already started for generation "
+                PortalLog.i(TAG, "forwardToPortal(prepareDrag=true) skipped: already started for generation "
                         + sGestureGeneration);
                 return;
             }
@@ -10142,7 +10783,7 @@ public final class Bridge {
                 if (!TextUtils.isEmpty(stagedStr)) {
                     imageContentUri = Uri.parse(stagedStr);
                 } else {
-                    imageContentUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(imageCacheName));
+                    imageContentUri = Uri.parse(systemUiIncomingPrefix() + Uri.encode(imageCacheName));
                 }
             }
         }
@@ -10155,7 +10796,7 @@ public final class Bridge {
                 if (!TextUtils.isEmpty(stagedStr)) {
                     imageContentUri = Uri.parse(stagedStr);
                 } else {
-                    imageContentUri = Uri.parse(SYSUI_INCOMING_PREFIX + Uri.encode(imageCacheName));
+                    imageContentUri = Uri.parse(systemUiIncomingPrefix() + Uri.encode(imageCacheName));
                 }
             }
             payload.putString("stagedCacheName", imageCacheName);
@@ -10175,7 +10816,7 @@ public final class Bridge {
             imageMimeType = TextUtils.isEmpty(normalizedMime) ? "application/octet-stream" : normalizedMime;
             payload.putString("stagedImageMime", imageMimeType);
             intent.putExtra("imageMimeType", imageMimeType);
-            Log.i(TAG, "staged image name=" + imageCacheName
+            PortalLog.i(TAG, "staged image name=" + imageCacheName
                     + " mime=" + imageMimeType
                     + " sourceMime=" + lowerSourceMime
                     + " bitmap=" + describeBitmap(payload));
@@ -10191,7 +10832,7 @@ public final class Bridge {
             intent.putExtra("imageUri", imageContentUri.toString());
             intent.putExtra("imageFileName", imageFileName);
             intent.putExtra("imageMimeType", imageMimeType);
-            Log.i(TAG, "staged image uri=" + imageContentUri);
+            PortalLog.i(TAG, "staged image uri=" + imageContentUri);
         }
         if (dragBitmap != null) {
             // Compressed thumbnail for UI/QR scan only (never send raw Bitmap over broadcast Parcel)
@@ -10205,7 +10846,7 @@ public final class Bridge {
         if (source != null) {
             intent.putExtra("sourcePkg", source);
         }
-        Log.i(TAG, "forward -> portal text=" + (text == null ? "null" : text.length() + " chars")
+        PortalLog.i(TAG, "forward -> portal text=" + (text == null ? "null" : text.length() + " chars")
                 + " bitmap=" + describeBitmap(payload)
                 + " file=" + (filePfd == null ? "null" : payload.getString("fileName"))
                 + " cache=" + imageCacheName
@@ -10225,13 +10866,13 @@ public final class Bridge {
             sysUiBroadcast.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
             int parcelSize = enforceBroadcastParcelBudget(sysUiBroadcast, MAX_SHOW_PARCEL_BYTES);
             if (parcelSize < 0) {
-                Log.w(TAG, "forward SHOW broadcast skipped: parcel exceeds budget");
+                PortalLog.w(TAG, "forward SHOW broadcast skipped: parcel exceeds budget");
             } else {
-                context.sendBroadcast(sysUiBroadcast);
-                Log.i(TAG, "forward SHOW broadcast sent to SystemUI parcel=" + parcelSize + "B");
+                sendPortalBroadcast(context, sysUiBroadcast);
+                PortalLog.i(TAG, "forward SHOW broadcast sent to SystemUI parcel=" + parcelSize + "B");
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "forward SHOW broadcast to SystemUI failed", throwable);
+            PortalLog.w(TAG, "forward SHOW broadcast to SystemUI failed", throwable);
         }
     }
 
@@ -10308,7 +10949,7 @@ public final class Bridge {
             return;
         }
         sActiveShadowSquare = square;
-        Log.i(TAG, "shadow update called square=" + square);
+        PortalLog.i(TAG, "shadow update called square=" + square);
         Runnable action = () -> animateShadowMorph(view, square);
         if (Looper.myLooper() != Looper.getMainLooper()) {
             sMainHandler.post(action);
@@ -10348,7 +10989,7 @@ public final class Bridge {
             }
         } catch (Throwable ignored) {
         }
-        Log.i(TAG, "shadow dim=" + dim);
+        PortalLog.i(TAG, "shadow dim=" + dim);
     }
 
     private static int sLastNotifiedState = -1;
@@ -10383,11 +11024,11 @@ public final class Bridge {
             sysUiIntent.putExtra("position", sTriggerPosition);
             sysUiIntent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
             sysUiIntent.setPackage("com.android.systemui");
-            context.sendBroadcast(sysUiIntent);
+            sendPortalBroadcast(context, sysUiIntent);
 
-            Log.i(TAG, "notified portal drag state=" + state + " x=" + x + " y=" + y + " pos=" + sTriggerPosition);
+            PortalLog.i(TAG, "notified portal drag state=" + state + " x=" + x + " y=" + y + " pos=" + sTriggerPosition);
         } catch (Throwable t) {
-            Log.w(TAG, "notifyPortalDragState failed", t);
+            PortalLog.w(TAG, "notifyPortalDragState failed", t);
         }
     }
 
@@ -10434,10 +11075,10 @@ public final class Bridge {
             }
             View view = sLastTouchView;
             if (view == null || !view.isAttachedToWindow()) {
-                Log.i(TAG, "system drag skipped: no attached view");
+                PortalLog.i(TAG, "system drag skipped: no attached view");
                 return false;
             }
-            Log.i(TAG, "startSystemDrag enter target=" + view.getClass().getName()
+            PortalLog.i(TAG, "startSystemDrag enter target=" + view.getClass().getName()
                     + " roots=" + getGlobalRootViews().size());
             if (context == null) {
                 context = view.getContext();
@@ -10447,14 +11088,14 @@ public final class Bridge {
                 return false;
             }
             if (SystemClock.uptimeMillis() - sLastTouchAt > Math.max(3000, sLongPressDurationMs + 2000)) {
-                Log.i(TAG, "system drag skipped: stale long press");
+                PortalLog.i(TAG, "system drag skipped: stale long press");
                 return false;
             }
             if (TextUtils.isEmpty(text) && bitmap == null && imageUri == null) {
                 return false;
             }
             if (!CaptureTiming.shouldStartDragImmediately(sImmediateDragShadow, sMovedSinceDown)) {
-                Log.i(TAG, "system drag skipped: stationary long press");
+                PortalLog.i(TAG, "system drag skipped: stationary long press");
                 return false;
             }
             View target = view;
@@ -10495,14 +11136,14 @@ public final class Bridge {
                 ClipData.Item item = new ClipData.Item(
                         TextUtils.isEmpty(text) ? null : text, null, null, imageUri);
                 clip = new ClipData(description, item);
-                Log.i(TAG, "startSystemDrag: dragging URI " + imageUri + " mime=" + mime + " label=" + clipLabel);
+                PortalLog.i(TAG, "startSystemDrag: dragging URI " + imageUri + " mime=" + mime + " label=" + clipLabel);
             } else {
                 ClipDescription description = new ClipDescription("content",
                         new String[]{"text/plain", "application/x-dragshare"});
                 attachDragCircle(description, view.getResources().getDisplayMetrics().density);
                 ClipData.Item item = new ClipData.Item(TextUtils.isEmpty(text) ? "" : text);
                 clip = new ClipData(description, item);
-                Log.i(TAG, "startSystemDrag: dragging text length=" + (text == null ? 0 : text.length()));
+                PortalLog.i(TAG, "startSystemDrag: dragging text length=" + (text == null ? 0 : text.length()));
             }
 
             DisplayMetrics metrics = view.getResources().getDisplayMetrics();
@@ -10512,137 +11153,7 @@ public final class Bridge {
                     target.getWidth(), screenW, screenH);
             try {
                 View root = target.getRootView();
-                root.setOnDragListener(new View.OnDragListener() {
-                    private float lastNotifiedMotionX = -1f;
-                    private float lastNotifiedMotionY = -1f;
-                    private boolean portalDrag;
-
-                    @Override
-                    public boolean onDrag(View v, DragEvent event) {
-                        if (event == null) return false;
-                        int action = event.getAction();
-                        if (action == DragEvent.ACTION_DRAG_STARTED) {
-                            ClipDescription description = event.getClipDescription();
-                            portalDrag = description != null
-                                    && description.hasMimeType(PORTAL_DRAG_MIME);
-                            if (!portalDrag) {
-                                return false;
-                            }
-                            sDragStartY = -1f;
-                            sDragStartX = -1f;
-                            suppressChildDragTargets(v, event);
-                            dismissTextSelectionUi(v);
-                            notifyPortalDragState(v.getContext(), 1, 0f, 0f);
-                            return true;
-                        }
-                        if (!portalDrag) {
-                            return false;
-                        }
-                        if (action == DragEvent.ACTION_DRAG_LOCATION) {
-                            if (event.getX() == 0f && event.getY() == 0f) {
-                                return true;
-                            }
-                            int[] loc = new int[2];
-                            v.getLocationOnScreen(loc);
-                            float screenX = loc[0] + event.getX();
-                            float screenY = loc[1] + event.getY();
-                            refreshShadowDim(v, screenX, screenY);
-                            if (sDragStartY < 0f) {
-                                sDragStartY = sDownRawY > 0 ? sDownRawY : screenY;
-                            }
-                            if (sDragStartX < 0f) {
-                                sDragStartX = sDownRawX > 0 ? sDownRawX : screenX;
-                            }
-                            if ("top".equals(sTriggerPosition)) {
-                                // The native island owns its own entry/expanded geometry.
-                                // Keep the original shadow and full drag lifecycle.
-                                updateSystemShadow(false);
-                                notifyPortalDragState(v.getContext(), 1, screenX, screenY);
-                                return true;
-                            }
-                            boolean isRight = "right".equals(sTriggerPosition);
-                            float enterFactor = sTriggerThreshold > 0f ? sTriggerThreshold : 0.76f;
-                            float exitFactor = Math.max(0.40f, enterFactor - 0.06f);
-
-                            boolean inHotZone;
-                            if (isRight) {
-                                int enterThreshold = (int) (screenW * enterFactor);
-                                int exitThreshold = (int) (screenW * exitFactor);
-                                if (sDragStartX >= enterThreshold) {
-                                    float rightwardRequired = dp(v.getContext(), 35);
-                                    if (sActiveShadowSquare) {
-                                        inHotZone = (screenX >= sDragStartX + dp(v.getContext(), 10)) && (screenX >= exitThreshold);
-                                    } else {
-                                        inHotZone = (screenX >= sDragStartX + rightwardRequired) && (screenX >= enterThreshold);
-                                    }
-                                } else {
-                                    inHotZone = sActiveShadowSquare
-                                            ? (screenX >= exitThreshold)
-                                            : (screenX >= enterThreshold);
-                                }
-                            } else {
-                                int enterThreshold = (int) (screenH * enterFactor);
-                                int exitThreshold = (int) (screenH * exitFactor);
-                                if (sDragStartY >= enterThreshold) {
-                                    float downwardRequired = dp(v.getContext(), 35);
-                                    if (sActiveShadowSquare) {
-                                        inHotZone = (screenY >= sDragStartY + dp(v.getContext(), 10)) && (screenY >= exitThreshold);
-                                    } else {
-                                        inHotZone = (screenY >= sDragStartY + downwardRequired) && (screenY >= enterThreshold);
-                                    }
-                                } else {
-                                    inHotZone = sActiveShadowSquare
-                                            ? (screenY >= exitThreshold)
-                                            : (screenY >= enterThreshold);
-                                }
-                            }
-                            if (inHotZone != sActiveShadowSquare) {
-                                Log.i(TAG, "onDrag hotZone=" + inHotZone + " screenX=" + screenX + " screenY=" + screenY + " pos=" + sTriggerPosition);
-                                updateSystemShadow(inHotZone);
-                                notifyPortalDragState(v.getContext(), inHotZone ? 2 : 1, screenX, screenY);
-                                lastNotifiedMotionX = screenX;
-                                lastNotifiedMotionY = screenY;
-                            } else if (!inHotZone) {
-                                float dist = (float) Math.hypot(screenX - lastNotifiedMotionX, screenY - lastNotifiedMotionY);
-                                if (dist > 2.0f) {
-                                    lastNotifiedMotionX = screenX;
-                                    lastNotifiedMotionY = screenY;
-                                    notifyPortalDragState(v.getContext(), 1, screenX, screenY);
-                                }
-                            }
-                            return true;
-                        }
-                        if (action == DragEvent.ACTION_DROP) {
-                            sDragStartY = -1f;
-                            sDragStartX = -1f;
-                            cancelShadowMorphAnimator();
-                            return false;
-                        }
-                        if (action == DragEvent.ACTION_DRAG_ENDED) {
-                            sDragStartY = -1f;
-                            sDragStartX = -1f;
-                            if (sPendingSelectionCleanup120 != null) {
-                                sMainHandler.removeCallbacks(sPendingSelectionCleanup120);
-                            }
-                            if (sPendingSelectionCleanup350 != null) {
-                                sMainHandler.removeCallbacks(sPendingSelectionCleanup350);
-                            }
-                            dismissTextSelectionUi(v);
-                            cancelShadowMorphAnimator();
-                            sShadowMorphProgress = 0f;
-                            sShadowDim = false;
-                            sActiveShadowSquare = false;
-                            notifyPortalDragState(v.getContext(), 0, 0f, 0f);
-                            sActiveDragView = null;
-                            sActiveDragText = null;
-                            sActiveDragBitmap = null;
-                            sGestureState.set(STATE_IDLE);
-                            portalDrag = false;
-                            return true;
-                        }
-                        return false;
-                    }
-                });
+                ensurePortalDragListener(root);
             } catch (Throwable ignored) {
             }
             sActiveDragView = target;
@@ -10689,13 +11200,736 @@ public final class Bridge {
                 sActiveDragBitmap = null;
                 sGestureState.set(STATE_IDLE);
             }
-            Log.i(TAG, "system drag started=" + started + " target=" + target.getClass().getName()
+            PortalLog.i(TAG, "system drag started=" + started + " target=" + target.getClass().getName()
                     + " text=" + (text == null ? "null" : text.length()));
             return started;
         } catch (Throwable throwable) {
-            Log.w(TAG, "startSystemDrag failed", throwable);
+            PortalLog.w(TAG, "startSystemDrag failed", throwable);
             return false;
         }
+    }
+
+    private static void scheduleTargetDragListener(Activity activity) {
+        if (activity == null) return;
+        final WeakReference<Activity> ref = new WeakReference<>(activity);
+        Runnable task = () -> {
+            Activity current = ref.get();
+            if (current != null && !current.isFinishing() && !current.isDestroyed()) {
+                attachTargetDragListener(current);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            attachTargetDragListener(activity);
+            if (activity.getWindow() == null || activity.getWindow().peekDecorView() == null) {
+                sMainHandler.post(task);
+            }
+        } else {
+            sMainHandler.post(task);
+        }
+    }
+
+    private static void attachTargetDragListener(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        try {
+            android.view.Window window = activity.getWindow();
+            if (window == null) return;
+            // Use peekDecorView() so we never force early installDecor() before setContentView().
+            View decor = window.peekDecorView();
+            if (decor == null) return;
+            ensurePortalDragListener(decor);
+            sLastTargetAttachedActivityRef = new WeakReference<>(activity);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static View.OnDragListener getExistingOnDragListener(View view) {
+        if (view == null) return null;
+        try {
+            if (!sOnDragListenerFieldsResolved) {
+                sOnDragListenerFieldsResolved = true;
+                try {
+                    Field infoField = View.class.getDeclaredField("mListenerInfo");
+                    infoField.setAccessible(true);
+                    sListenerInfoField = infoField;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (sListenerInfoField == null) return null;
+            Object info = sListenerInfoField.get(view);
+            if (info == null) return null;
+            if (sOnDragListenerField == null) {
+                try {
+                    Field listenerField = info.getClass().getDeclaredField("mOnDragListener");
+                    listenerField.setAccessible(true);
+                    sOnDragListenerField = listenerField;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            Object listener = sOnDragListenerField.get(info);
+            return listener instanceof View.OnDragListener ? (View.OnDragListener) listener : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void ensurePortalDragListener(View root) {
+        if (root == null) return;
+        View.OnDragListener current = getExistingOnDragListener(root);
+        if (current instanceof PortalDragListener) {
+            return;
+        }
+        PortalDragListener existing = sPortalDragListeners.get(root);
+        if (existing != null && current == null) {
+            root.setOnDragListener(existing);
+            return;
+        }
+        PortalDragListener listener = new PortalDragListener(current);
+        sPortalDragListeners.put(root, listener);
+        root.setOnDragListener(listener);
+    }
+
+    private static final class PortalDragListener implements View.OnDragListener {
+        private final View.OnDragListener mPreviousListener;
+        private float lastNotifiedMotionX = -1f;
+        private float lastNotifiedMotionY = -1f;
+        private boolean mPortalDrag;
+        private boolean mTransferDockDrag;
+        private boolean mIsSourceDrag;
+        private boolean mTargetPlainTextDrop;
+
+        PortalDragListener(View.OnDragListener previousListener) {
+            mPreviousListener = previousListener;
+        }
+
+        private void resetSession() {
+            mPortalDrag = false;
+            mTransferDockDrag = false;
+            mIsSourceDrag = false;
+            mTargetPlainTextDrop = false;
+        }
+
+        @Override
+        public boolean onDrag(View v, DragEvent event) {
+            if (event == null) return false;
+            int action = event.getAction();
+            if (action == DragEvent.ACTION_DRAG_STARTED) {
+                ClipDescription description = event.getClipDescription();
+                mPortalDrag = description != null && description.hasMimeType(PORTAL_DRAG_MIME);
+                mTransferDockDrag = description != null && description.hasMimeType(TRANSFER_DOCK_DRAG_MIME);
+                if (!mPortalDrag && !mTransferDockDrag) {
+                    mIsSourceDrag = false;
+                    mTargetPlainTextDrop = false;
+                    return mPreviousListener != null && mPreviousListener.onDrag(v, event);
+                }
+                // Only suppress children when THIS window originated the current portal drag.
+                mIsSourceDrag = mPortalDrag && sActiveDragView != null && sActiveDragView.getRootView() == v;
+                if (mIsSourceDrag) {
+                    mTargetPlainTextDrop = false;
+                    sDragStartY = -1f;
+                    sDragStartX = -1f;
+                    suppressChildDragTargets(v, event);
+                    dismissTextSelectionUi(v);
+                    notifyPortalDragState(v.getContext(), 1, 0f, 0f);
+                    return true;
+                }
+                mTargetPlainTextDrop = isPlainTextPortalDescription(description);
+                if (!mTargetPlainTextDrop) {
+                    return mPreviousListener != null && mPreviousListener.onDrag(v, event);
+                }
+                return true;
+            }
+            if (!mIsSourceDrag && !mTargetPlainTextDrop) {
+                boolean handled = mPreviousListener != null && mPreviousListener.onDrag(v, event);
+                if (action == DragEvent.ACTION_DRAG_ENDED) {
+                    resetSession();
+                }
+                return handled;
+            }
+            if (mIsSourceDrag) {
+                if (action == DragEvent.ACTION_DRAG_LOCATION) {
+                    if (event.getX() == 0f && event.getY() == 0f) {
+                        return true;
+                    }
+                    int[] loc = new int[2];
+                    v.getLocationOnScreen(loc);
+                    float screenX = loc[0] + event.getX();
+                    float screenY = loc[1] + event.getY();
+                    refreshShadowDim(v, screenX, screenY);
+                    if (sDragStartY < 0f) {
+                        sDragStartY = sDownRawY > 0 ? sDownRawY : screenY;
+                    }
+                    if (sDragStartX < 0f) {
+                        sDragStartX = sDownRawX > 0 ? sDownRawX : screenX;
+                    }
+                    if ("top".equals(sTriggerPosition)) {
+                        // The native island owns its own entry/expanded geometry.
+                        // Keep the original shadow and full drag lifecycle.
+                        updateSystemShadow(false);
+                        notifyPortalDragState(v.getContext(), 1, screenX, screenY);
+                        return true;
+                    }
+                    int screenW = sActiveDragScreenWidth > 0
+                            ? sActiveDragScreenWidth : v.getResources().getDisplayMetrics().widthPixels;
+                    int screenH = sActiveDragScreenHeight > 0
+                            ? sActiveDragScreenHeight : getPhysicalScreenHeight(v.getContext());
+                    boolean isRight = "right".equals(sTriggerPosition);
+                    float enterFactor = sTriggerThreshold > 0f ? sTriggerThreshold : 0.76f;
+                    float exitFactor = Math.max(0.40f, enterFactor - 0.06f);
+
+                    boolean inHotZone;
+                    if (isRight) {
+                        int enterThreshold = (int) (screenW * enterFactor);
+                        int exitThreshold = (int) (screenW * exitFactor);
+                        if (sDragStartX >= enterThreshold) {
+                            float rightwardRequired = dp(v.getContext(), 35);
+                            if (sActiveShadowSquare) {
+                                inHotZone = (screenX >= sDragStartX + dp(v.getContext(), 10)) && (screenX >= exitThreshold);
+                            } else {
+                                inHotZone = (screenX >= sDragStartX + rightwardRequired) && (screenX >= enterThreshold);
+                            }
+                        } else {
+                            inHotZone = sActiveShadowSquare
+                                    ? (screenX >= exitThreshold)
+                                    : (screenX >= enterThreshold);
+                        }
+                    } else {
+                        int enterThreshold = (int) (screenH * enterFactor);
+                        int exitThreshold = (int) (screenH * exitFactor);
+                        if (sDragStartY >= enterThreshold) {
+                            float downwardRequired = dp(v.getContext(), 35);
+                            if (sActiveShadowSquare) {
+                                inHotZone = (screenY >= sDragStartY + dp(v.getContext(), 10)) && (screenY >= exitThreshold);
+                            } else {
+                                inHotZone = (screenY >= sDragStartY + downwardRequired) && (screenY >= enterThreshold);
+                            }
+                        } else {
+                            inHotZone = sActiveShadowSquare
+                                    ? (screenY >= exitThreshold)
+                                    : (screenY >= enterThreshold);
+                        }
+                    }
+                    if (inHotZone != sActiveShadowSquare) {
+                        PortalLog.i(TAG, "onDrag hotZone=" + inHotZone + " screenX=" + screenX + " screenY=" + screenY + " pos=" + sTriggerPosition);
+                        updateSystemShadow(inHotZone);
+                        notifyPortalDragState(v.getContext(), inHotZone ? 2 : 1, screenX, screenY);
+                        lastNotifiedMotionX = screenX;
+                        lastNotifiedMotionY = screenY;
+                    } else if (!inHotZone) {
+                        float dist = (float) Math.hypot(screenX - lastNotifiedMotionX, screenY - lastNotifiedMotionY);
+                        if (dist > 2.0f) {
+                            lastNotifiedMotionX = screenX;
+                            lastNotifiedMotionY = screenY;
+                            notifyPortalDragState(v.getContext(), 1, screenX, screenY);
+                        }
+                    }
+                    return true;
+                }
+                if (action == DragEvent.ACTION_DROP) {
+                    sDragStartY = -1f;
+                    sDragStartX = -1f;
+                    cancelShadowMorphAnimator();
+                    // Rule 3: source-window drops always return false for native fly-back.
+                    return false;
+                }
+                if (action == DragEvent.ACTION_DRAG_ENDED) {
+                    sDragStartY = -1f;
+                    sDragStartX = -1f;
+                    if (sPendingSelectionCleanup120 != null) {
+                        sMainHandler.removeCallbacks(sPendingSelectionCleanup120);
+                    }
+                    if (sPendingSelectionCleanup350 != null) {
+                        sMainHandler.removeCallbacks(sPendingSelectionCleanup350);
+                    }
+                    dismissTextSelectionUi(v);
+                    cancelShadowMorphAnimator();
+                    sShadowMorphProgress = 0f;
+                    sShadowDim = false;
+                    sActiveShadowSquare = false;
+                    notifyPortalDragState(v.getContext(), 0, 0f, 0f);
+                    sActiveDragView = null;
+                    sActiveDragText = null;
+                    sActiveDragBitmap = null;
+                    sGestureState.set(STATE_IDLE);
+                    resetSession();
+                    return true;
+                }
+                return false;
+            }
+            // Target window: only runs on ACTION_DROP if no child consumed the drop.
+            if (action == DragEvent.ACTION_DRAG_LOCATION) {
+                return true;
+            }
+            if (action == DragEvent.ACTION_DROP) {
+                if (tryHandleTargetPlainTextDrop(v, event)) {
+                    return true;
+                }
+                return mPreviousListener != null && mPreviousListener.onDrag(v, event);
+            }
+            if (action == DragEvent.ACTION_DRAG_ENDED) {
+                if (mPreviousListener != null) {
+                    mPreviousListener.onDrag(v, event);
+                }
+                resetSession();
+                return true;
+            }
+            return mPreviousListener != null && mPreviousListener.onDrag(v, event);
+        }
+    }
+
+    private static boolean isPlainTextPortalDescription(ClipDescription description) {
+        if (description == null
+                || !description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
+            return false;
+        }
+        if (!description.hasMimeType(PORTAL_DRAG_MIME)
+                && !description.hasMimeType(TRANSFER_DOCK_DRAG_MIME)) {
+            return false;
+        }
+        for (int i = 0; i < description.getMimeTypeCount(); i++) {
+            String mime = description.getMimeType(i);
+            if (!ClipDescription.MIMETYPE_TEXT_PLAIN.equals(mime)
+                    && !PORTAL_DRAG_MIME.equals(mime)
+                    && !TRANSFER_DOCK_DRAG_MIME.equals(mime)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String extractPlainTextDrop(ClipData clip) {
+        if (clip == null || clip.getItemCount() == 0
+                || !isPlainTextPortalDescription(clip.getDescription())) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            ClipData.Item item = clip.getItemAt(i);
+            if (item == null || item.getUri() != null || item.getIntent() != null) {
+                return null;
+            }
+            CharSequence part = item.getText();
+            int sep = i == 0 ? 0 : 1;
+            if (part == null || part.length() == 0
+                    || part.length() > MAX_PLAIN_TEXT_DROP_CHARS - out.length() - sep) {
+                return null;
+            }
+            if (sep != 0) out.append('\n');
+            out.append(part);
+        }
+        return out.length() == 0 ? null : out.toString();
+    }
+
+    private static boolean tryHandleTargetPlainTextDrop(View root, DragEvent event) {
+        try {
+            String text = extractPlainTextDrop(event.getClipData());
+            if (text == null) {
+                return false;
+            }
+            int[] loc = screenLoc(root);
+            float rawX = loc[0] + event.getX();
+            float rawY = loc[1] + event.getY();
+            View hit = findDropEditableTarget(root, rawX, rawY);
+            if (hit == null) {
+                PortalLog.i(TAG, "target drop miss xy=(" + (int) rawX + "," + (int) rawY
+                        + ") reason=no_editable_target");
+                return false;
+            }
+            if (isOrdinaryEditableTextView(hit)) {
+                boolean ok = insertIntoEditableTextView((TextView) hit, rawX, rawY, text);
+                if (!ok) {
+                    PortalLog.i(TAG, "target drop miss xy=(" + (int) rawX + "," + (int) rawY
+                            + ") reason=textview_rejected view=" + hit.getClass().getSimpleName());
+                }
+                return ok;
+            }
+            if (isComposeView(hit)) {
+                boolean ok = tryInsertIntoComposeEditable(hit, rawX, rawY, text);
+                if (!ok) {
+                    PortalLog.i(TAG, "target drop miss xy=(" + (int) rawX + "," + (int) rawY
+                            + ") reason=compose_rejected view=" + hit.getClass().getSimpleName());
+                }
+                return ok;
+            }
+            PortalLog.i(TAG, "target drop miss xy=(" + (int) rawX + "," + (int) rawY
+                    + ") reason=blocked_by view=" + hit.getClass().getSimpleName());
+            return false;
+        } catch (Throwable throwable) {
+            // Never log dropped text or editor contents.
+            PortalLog.w(TAG, "target plain-text drop failed: " + throwable.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /**
+     * Backtracking reverse-z-order hit test for plain-text drops. Unlike
+     * findDeepTouchView(), empty transparent overlay containers (for example
+     * QQ's full-screen empty FragmentContainerView above the chat fragment)
+     * must not swallow the drop before reaching an EditText underneath.
+     */
+    private static View findDropEditableTarget(View view, float rawX, float rawY) {
+        if (view == null || view.getVisibility() != View.VISIBLE
+                || !isRenderedOnScreen(view) || isPassthroughOverlay(view)) {
+            return null;
+        }
+        int[] loc = screenLoc(view);
+        int left = loc[0];
+        int top = loc[1];
+        int right = left + view.getWidth();
+        int bottom = top + view.getHeight();
+        if (rawX < left - 4 || rawX > right + 4 || rawY < top - 4 || rawY > bottom + 4) {
+            return null;
+        }
+        if (isOrdinaryEditableTextView(view)) {
+            return view;
+        }
+        if (isPasswordEditableTextView(view)) {
+            return view;
+        }
+        if (isComposeView(view)) {
+            if (view instanceof ViewGroup) {
+                View childHit = findDropEditableInGroup((ViewGroup) view, rawX, rawY);
+                if (childHit != null) {
+                    return childHit;
+                }
+            }
+            return findComposeEditableMatchAt(view, rawX, rawY) != null ? view : null;
+        }
+        if (view instanceof ViewGroup) {
+            return findDropEditableInGroup((ViewGroup) view, rawX, rawY);
+        }
+        if (isOpaqueBlockingLeaf(view)) {
+            return view;
+        }
+        return null;
+    }
+
+    private static View findDropEditableInGroup(ViewGroup group, float rawX, float rawY) {
+        for (int i = group.getChildCount() - 1; i >= 0; i--) {
+            View childHit = findDropEditableTarget(group.getChildAt(i), rawX, rawY);
+            if (childHit != null) {
+                return childHit;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isPasswordEditableTextView(View view) {
+        if (!(view instanceof TextView)) {
+            return false;
+        }
+        TextView tv = (TextView) view;
+        return tv.getKeyListener() != null && isPasswordInputType(tv.getInputType());
+    }
+
+    private static boolean isOpaqueBlockingLeaf(View view) {
+        Drawable bg = view.getBackground();
+        return view.getAlpha() >= 0.9f && bg != null && bg.getOpacity() == PixelFormat.OPAQUE;
+    }
+
+    private static boolean isPasswordInputType(int inputType) {
+        int cls = inputType & InputType.TYPE_MASK_CLASS;
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        if (cls == InputType.TYPE_CLASS_TEXT) {
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        }
+        if (cls == InputType.TYPE_CLASS_NUMBER) {
+            return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+        }
+        return false;
+    }
+
+    private static boolean isOrdinaryEditableTextView(View view) {
+        if (!(view instanceof TextView) || !view.isEnabled()) {
+            return false;
+        }
+        TextView tv = (TextView) view;
+        if (tv.getKeyListener() == null || tv.getEditableText() == null) {
+            return false;
+        }
+        int inputType = tv.getInputType();
+        if (inputType == InputType.TYPE_NULL || isPasswordInputType(inputType)) {
+            return false;
+        }
+        return (tv instanceof EditText) || tv.isFocusable();
+    }
+
+    private static boolean insertIntoEditableTextView(TextView tv, float rawX, float rawY, String text) {
+        Editable editable = tv.getEditableText();
+        if (editable == null || editable.length() + text.length() > MAX_PLAIN_TEXT_DROP_CHARS) {
+            return false;
+        }
+        int insertAt = editable.length();
+        try {
+            if (tv.getLayout() != null) {
+                int[] loc = screenLoc(tv);
+                int offset = tv.getOffsetForPosition(rawX - loc[0], rawY - loc[1]);
+                if (offset >= 0 && offset <= editable.length()) {
+                    insertAt = offset;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!tv.hasFocus() && tv.isFocusable()) {
+            tv.requestFocus();
+        }
+        int beforeLen = editable.length();
+        editable.insert(insertAt, text);
+        int afterLen = editable.length();
+        if (afterLen == beforeLen) {
+            return false;
+        }
+        int insertedLen = Math.max(0, afterLen - beforeLen);
+        int cursor = Math.min(afterLen, insertAt + insertedLen);
+        Selection.setSelection(editable, cursor);
+        PortalLog.i(TAG, "target drop inserted into " + tv.getClass().getSimpleName()
+                + " len=" + insertedLen);
+        return true;
+    }
+
+    private static final class ComposeEditableMatch {
+        final int depth;
+        final int area;
+        final Object editableValue;
+        final Object insertAction;
+        final Object setTextAction;
+
+        ComposeEditableMatch(int depth, int area, Object editableValue,
+                             Object insertAction, Object setTextAction) {
+            this.depth = depth;
+            this.area = area;
+            this.editableValue = editableValue;
+            this.insertAction = insertAction;
+            this.setTextAction = setTextAction;
+        }
+    }
+
+    private static ComposeEditableMatch findComposeEditableMatchAt(View composeView, float rawX, float rawY) {
+        View actualComposeView = resolveAndroidComposeView(composeView);
+        if (actualComposeView == null) {
+            actualComposeView = composeView;
+        }
+        int[] loc = screenLoc(actualComposeView);
+        float localX = rawX - loc[0];
+        float localY = rawY - loc[1];
+        if (localX < -12 || localX > actualComposeView.getWidth() + 12
+                || localY < -12 || localY > actualComposeView.getHeight() + 12) {
+            return null;
+        }
+        Object owner = getComposeSemanticsOwner(actualComposeView);
+        if (owner == null) return null;
+        Object rootNode = getComposeUnmergedRoot(owner);
+        if (rootNode == null) return null;
+
+        Rect rootBounds = getComposeNodeBounds(rootNode);
+        float touchX = localX;
+        float touchY = localY;
+        if (rootBounds != null
+                && !rootBounds.contains((int) localX, (int) localY)
+                && rootBounds.contains((int) rawX, (int) rawY)) {
+            touchX = rawX;
+            touchY = rawY;
+        }
+        ComposeEditableMatch[] best = new ComposeEditableMatch[1];
+        findComposeEditableAt(rootNode, 0, touchX, touchY, best);
+        return best[0];
+    }
+
+    private static boolean tryInsertIntoComposeEditable(View composeView, float rawX, float rawY, String text) {
+        ComposeEditableMatch match = findComposeEditableMatchAt(composeView, rawX, rawY);
+        if (match == null) {
+            return false;
+        }
+        Class<?> annotatedClass = match.editableValue.getClass();
+        if (match.insertAction != null
+                && invokeComposeTextAction(match.insertAction, annotatedClass, text)) {
+            PortalLog.i(TAG, "target drop inserted into Compose editable (cursor) len=" + text.length());
+            return true;
+        }
+        if (match.setTextAction != null) {
+            String existing = extractComposeEditableText(match.editableValue);
+            if (existing != null && existing.length() + text.length() <= MAX_PLAIN_TEXT_DROP_CHARS
+                    && invokeComposeTextAction(match.setTextAction, annotatedClass, existing + text)) {
+                PortalLog.i(TAG, "target drop inserted into Compose editable (set) len=" + text.length());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void findComposeEditableAt(Object node, int depth, float touchX, float touchY,
+                                              ComposeEditableMatch[] best) {
+        if (node == null || depth > 40) return;
+        Rect bounds = getComposeNodeBounds(node);
+        if (bounds == null || !bounds.contains(Math.round(touchX), Math.round(touchY))) {
+            return;
+        }
+        Object config = getComposeConfig(node);
+        if (config != null) {
+            java.util.HashMap<String, Object> props = new java.util.HashMap<>();
+            collectComposeRawProperties(config, props);
+            Object editable = props.get("EditableText");
+            if (editable != null && !props.containsKey("Password") && !props.containsKey("Disabled")) {
+                Object insertAction = props.get("InsertTextAtCursor");
+                Object setTextAction = props.get("SetText");
+                if (insertAction != null || setTextAction != null) {
+                    int area = Math.max(0, bounds.width()) * Math.max(0, bounds.height());
+                    if (best[0] == null || depth > best[0].depth
+                            || (depth == best[0].depth && area < best[0].area)) {
+                        best[0] = new ComposeEditableMatch(depth, area, editable, insertAction, setTextAction);
+                    }
+                }
+            }
+        }
+        List<Object> children = getComposeChildren(node);
+        if (children != null) {
+            for (Object child : children) {
+                findComposeEditableAt(child, depth + 1, touchX, touchY, best);
+            }
+        }
+    }
+
+    private static String shortSemanticsKey(String keyName) {
+        if (keyName == null) return null;
+        int dot = keyName.lastIndexOf('.');
+        return dot >= 0 ? keyName.substring(dot + 1) : keyName;
+    }
+
+    private static void putRawSemanticsProp(Map<String, Object> out, Object rawKey, Object value) {
+        if (rawKey == null || value == null) return;
+        String key = shortSemanticsKey(getSemanticsKeyName(rawKey));
+        if (key != null && !out.containsKey(key)) {
+            out.put(key, value);
+        }
+    }
+
+    private static void collectComposeRawProperties(Object config, Map<String, Object> out) {
+        if (config instanceof Iterable) {
+            try {
+                for (Object item : (Iterable<?>) config) {
+                    if (item instanceof Map.Entry) {
+                        Map.Entry<?, ?> entry = (Map.Entry<?, ?>) item;
+                        putRawSemanticsProp(out, entry.getKey(), entry.getValue());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : config.getClass().getDeclaredFields()) {
+            try {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                Object sub = f.get(config);
+                if (sub == null) continue;
+                Field keysField = null;
+                Field valsField = null;
+                for (Class<?> sc = sub.getClass(); sc != null && sc != Object.class; sc = sc.getSuperclass()) {
+                    for (Field sf : sc.getDeclaredFields()) {
+                        if (sf.getType() == Object[].class) {
+                            if (keysField == null) keysField = sf;
+                            else if (valsField == null) { valsField = sf; break; }
+                        }
+                    }
+                    if (keysField != null && valsField != null) break;
+                }
+                if (keysField != null && valsField != null) {
+                    keysField.setAccessible(true);
+                    valsField.setAccessible(true);
+                    Object[] keys = (Object[]) keysField.get(sub);
+                    Object[] vals = (Object[]) valsField.get(sub);
+                    if (keys != null && vals != null) {
+                        int len = Math.min(keys.length, vals.length);
+                        for (int i = 0; i < len; i++) {
+                            putRawSemanticsProp(out, keys[i], vals[i]);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (out.isEmpty()) {
+            Map<?, ?> propsMap = findPropsMap(config);
+            if (propsMap != null) {
+                for (Map.Entry<?, ?> entry : propsMap.entrySet()) {
+                    putRawSemanticsProp(out, entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
+    private static String extractComposeEditableText(Object value) {
+        if (value == null) return null;
+        if (value instanceof CharSequence) return value.toString();
+        try {
+            Method getText = value.getClass().getMethod("getText");
+            Object res = getText.invoke(value);
+            if (res instanceof CharSequence) return res.toString();
+        } catch (Throwable ignored) {
+        }
+        String parsed = parseComposeTextValue(value);
+        return parsed != null ? parsed : "";
+    }
+
+    private static Object buildAnnotatedString(Class<?> cls, String text) {
+        if (cls == null || text == null) return null;
+        try {
+            return cls.getConstructor(String.class).newInstance(text);
+        } catch (Throwable ignored) {
+        }
+        try {
+            return cls.getConstructor(String.class, List.class).newInstance(text, Collections.emptyList());
+        } catch (Throwable ignored) {
+        }
+        try {
+            return cls.getConstructor(String.class, List.class, List.class)
+                    .newInstance(text, Collections.emptyList(), Collections.emptyList());
+        } catch (Throwable ignored) {
+        }
+        try {
+            for (java.lang.reflect.Constructor<?> ctor : cls.getConstructors()) {
+                Class<?>[] params = ctor.getParameterTypes();
+                if (params.length == 5 && params[0] == String.class
+                        && params[1] == List.class && params[2] == List.class
+                        && params[3] == int.class) {
+                    return ctor.newInstance(text, Collections.emptyList(),
+                            Collections.emptyList(), 6, null);
+                }
+                if (params.length == 4 && params[0] == String.class
+                        && params[1] == List.class && params[2] == int.class) {
+                    return ctor.newInstance(text, Collections.emptyList(), 2, null);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean invokeComposeTextAction(Object accessibilityAction, Class<?> annotatedClass, String text) {
+        Object arg = buildAnnotatedString(annotatedClass, text);
+        if (arg == null) return false;
+        try {
+            for (Class<?> c = accessibilityAction.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    f.setAccessible(true);
+                    Object fn = f.get(accessibilityAction);
+                    if (fn == null || fn instanceof CharSequence) continue;
+                    for (Method m : fn.getClass().getMethods()) {
+                        if ("invoke".equals(m.getName()) && m.getParameterCount() == 1) {
+                            m.setAccessible(true);
+                            Object res = m.invoke(fn, arg);
+                            return Boolean.TRUE.equals(res);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static Field sViewPrivateFlags2Field;
@@ -10774,7 +12008,7 @@ public final class Bridge {
             //    the view hierarchy (including rootGroup itself) when reflection is permitted.
             clearDragAcceptRecursive(rootGroup, 0);
         } catch (Throwable throwable) {
-            Log.w(TAG, "suppressChildDragTargets failed", throwable);
+            PortalLog.w(TAG, "suppressChildDragTargets failed", throwable);
         }
     }
 
@@ -10933,10 +12167,13 @@ public final class Bridge {
     private static boolean isPassthroughOverlay(View v) {
         if (v == null) return false;
         String name = v.getClass().getName();
+        // Swipe-back / Slidr layouts often OWN the content (WeChat's entire
+        // chat lives below SwipeBackLayout). Descend into these groups; only
+        // their leaf gesture layers may be discarded as overlays.
+        boolean navigationLayer = name.contains("Slidr") || name.contains("SwipeBack")
+                || name.contains("SlideBack");
         if (name.contains("CanvasProxyView")
-                || name.contains("Slidr")
-                || name.contains("SwipeBack")
-                || name.contains("SlideBack")
+                || (navigationLayer && !(v instanceof ViewGroup))
                 || name.contains("TouchProxy")
                 || name.contains("GestureOverlay")
                 || name.contains("TouchInterceptor")
@@ -10954,8 +12191,15 @@ public final class Bridge {
             }
         } catch (Throwable ignored) {
         }
-        if (!(v instanceof ViewGroup) && !isComposeView(v) && !isWebViewLike(v)
-                && !(v instanceof TextView) && !(v instanceof ImageView) && !isTextLikeView(v)) {
+        // A single-branch hit test must see through empty layout / image
+        // layers above the message, without discarding custom-drawn hosts.
+        boolean emptyLayout = v instanceof ViewGroup && ((ViewGroup) v).getChildCount() == 0
+                && v.willNotDraw() && v.getForeground() == null;
+        // Custom ImageView subclasses may draw their own bitmap with no drawable.
+        boolean emptyImage = v.getClass() == ImageView.class && ((ImageView) v).getDrawable() == null;
+        if ((!(v instanceof ViewGroup) || emptyLayout) && !isComposeView(v) && !isWebViewLike(v)
+                && !(v instanceof TextView) && (!(v instanceof ImageView) || emptyImage)
+                && !isTextLikeView(v)) {
             Drawable bg = v.getBackground();
             if (bg == null || bg.getOpacity() == PixelFormat.TRANSPARENT) {
                 if (!v.isClickable() && !v.isLongClickable()) {
@@ -11268,10 +12512,10 @@ public final class Bridge {
                         sLastTouchPoint.x, sLastTouchPoint.y, 0);
                 decor.dispatchTouchEvent(cancel);
                 cancel.recycle();
-                Log.i(TAG, "sent ACTION_CANCEL to decor");
+                PortalLog.i(TAG, "sent ACTION_CANCEL to decor");
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "cancelAppLongPress failed", throwable);
+            PortalLog.w(TAG, "cancelAppLongPress failed", throwable);
         }
     }
 
@@ -11343,7 +12587,7 @@ public final class Bridge {
                 dismissTextSelectionUi(textView);
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "dismissTextSelectionUi failed", throwable);
+            PortalLog.w(TAG, "dismissTextSelectionUi failed", throwable);
         }
     }
 
@@ -11535,7 +12779,7 @@ public final class Bridge {
             } catch (Throwable ignored) {
             }
         }
-        Log.i(TAG, "text selection ui dismissed selection=" + hadSelection
+        PortalLog.i(TAG, "text selection ui dismissed selection=" + hadSelection
                 + " actionMode=" + hadActionMode + " stopped=" + stopped
                 + " handlesHidden=" + handlesHidden
                 + " view=" + textView.getClass().getName());
@@ -11554,7 +12798,7 @@ public final class Bridge {
             method.invoke(target);
             return true;
         } catch (Throwable throwable) {
-            Log.w(TAG, "invokeNoArg " + name + " failed: " + throwable.getClass().getName());
+            PortalLog.w(TAG, "invokeNoArg " + name + " failed: " + throwable.getClass().getName());
             return false;
         }
     }
@@ -11605,9 +12849,9 @@ public final class Bridge {
             decorGroup.setOnDragListener((v, event) -> handleTiltDrag(context, decorGroup, bar, event));
             sMainHandler.removeCallbacks(sTiltTimeout);
             sMainHandler.postDelayed(sTiltTimeout, 15000);
-            Log.i(TAG, "tilt prepared, bar=" + barHeight);
+            PortalLog.i(TAG, "tilt prepared, bar=" + barHeight);
         } catch (Throwable throwable) {
-            Log.w(TAG, "showTiltEffect failed", throwable);
+            PortalLog.w(TAG, "showTiltEffect failed", throwable);
             hideTiltEffect();
         }
     }
@@ -11653,7 +12897,7 @@ public final class Bridge {
                 }
             }
         } catch (Throwable throwable) {
-            Log.d(TAG, "transformOtherRoots unavailable: " + throwable);
+            PortalLog.d(TAG, "transformOtherRoots unavailable: " + throwable);
         }
     }
 
@@ -11678,7 +12922,7 @@ public final class Bridge {
                 transformOtherRoots(sTiltDecor, p);
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "updateTiltProgress failed", throwable);
+            PortalLog.w(TAG, "updateTiltProgress failed", throwable);
         }
     }
 
@@ -11741,7 +12985,7 @@ public final class Bridge {
                     return true;
             }
         } catch (Throwable throwable) {
-            Log.w(TAG, "handleTiltDrag failed", throwable);
+            PortalLog.w(TAG, "handleTiltDrag failed", throwable);
             return true;
         }
     }
@@ -11772,7 +13016,7 @@ public final class Bridge {
             if (target.kind == BridgeTarget.KIND_SAVE) {
                 ClipboardManager clipboard = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
                 clipboard.setPrimaryClip(ClipData.newPlainText("portal", text == null ? "" : text));
-                Log.i(TAG, "bridge target save text=" + (text == null ? "null" : text.length()));
+                PortalLog.i(TAG, "bridge target save text=" + (text == null ? "null" : text.length()));
                 return;
             }
             if (target.kind == BridgeTarget.KIND_SEARCH) {
@@ -11790,9 +13034,9 @@ public final class Bridge {
             }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
-            Log.i(TAG, "bridge target share pkg=" + target.packageName);
+            PortalLog.i(TAG, "bridge target share pkg=" + target.packageName);
         } catch (Throwable throwable) {
-            Log.w(TAG, "performBridgeTarget failed", throwable);
+            PortalLog.w(TAG, "performBridgeTarget failed", throwable);
         }
     }
 
@@ -12083,7 +13327,7 @@ public final class Bridge {
                                 Layout.Alignment.ALIGN_NORMAL, lineSpacingMult, 0f, true);
                     }
                 } catch (Throwable t) {
-                    Log.w(TAG, "StaticLayout creation failed", t);
+                    PortalLog.w(TAG, "StaticLayout creation failed", t);
                 }
 
                 int padding = dp(12);
@@ -12331,18 +13575,791 @@ public final class Bridge {
         }
         return null;
     }
+
+    // ---- Isolated Full-Screen Recognition Original Image / GIF Helpers ----
+    // Strictly decoupled from single-finger drag extraction (AGENTS.md Rule 2).
+
+    static final class ScreenRecImagePayload {
+        final File file;
+        final byte[] bytes;
+        final Bitmap bitmap;
+        final String mime;
+        final boolean isAnimated;
+        final int width;
+        final int height;
+        final String source;
+        // Populated only when a ScreenRecognition Live Photo MP4 was resolved.
+        byte[] mp4Bytes;
+        File mp4File;
+
+        ScreenRecImagePayload(File file, byte[] bytes, Bitmap bitmap, String mime,
+                              boolean isAnimated, int width, int height, String source) {
+            this.file = file;
+            this.bytes = bytes;
+            this.bitmap = bitmap;
+            this.mime = mime;
+            this.isAnimated = isAnimated;
+            this.width = width;
+            this.height = height;
+            this.source = source;
+        }
+    }
+
+    static Object captureScreenRecProbeSeed(View view) {
+        if (view == null) return null;
+        try {
+            return captureAnimatedProbeSeed(view);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static Bitmap captureScreenRecFastBitmap(View view) {
+        if (view == null) return null;
+        try {
+            Bitmap tg = extractTelegramBitmap(view);
+            if (tg != null && !tg.isRecycled() && tg.getWidth() >= 64 && tg.getHeight() >= 64) {
+                return tg;
+            }
+            if (view instanceof ImageView) {
+                Bitmap unwrapped = unwrapBitmapDrawable(((ImageView) view).getDrawable(), 0);
+                if (unwrapped != null && !unwrapped.isRecycled()
+                        && unwrapped.getWidth() >= 64 && unwrapped.getHeight() >= 64) {
+                    return unwrapped;
+                }
+            } else if (isImageLikeView(view)) {
+                Bitmap custom = extractCustomBitmap(view);
+                if (custom != null && !custom.isRecycled()
+                        && custom.getWidth() >= 64 && custom.getHeight() >= 64) {
+                    return custom;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Bitmap unwrapBitmapDrawable(Drawable d, int depth) {
+        if (d == null || depth > 4) return null;
+        if (d instanceof BitmapDrawable) {
+            Bitmap b = ((BitmapDrawable) d).getBitmap();
+            return (b != null && !b.isRecycled()) ? b : null;
+        }
+        if (d instanceof android.graphics.drawable.DrawableWrapper) {
+            return unwrapBitmapDrawable(((android.graphics.drawable.DrawableWrapper) d).getDrawable(), depth + 1);
+        }
+        if (d instanceof android.graphics.drawable.DrawableContainer) {
+            Drawable current = d.getCurrent();
+            if (current != null && current != d) {
+                return unwrapBitmapDrawable(current, depth + 1);
+            }
+        }
+        if (d instanceof android.graphics.drawable.LayerDrawable) {
+            android.graphics.drawable.LayerDrawable ld = (android.graphics.drawable.LayerDrawable) d;
+            for (int i = ld.getNumberOfLayers() - 1; i >= 0; i--) {
+                Bitmap b = unwrapBitmapDrawable(ld.getDrawable(i), depth + 1);
+                if (b != null) return b;
+            }
+        }
+        return null;
+    }
+
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH) {
+        return resolveScreenRecImageOnBgInternal(
+                ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH);
+    }
+
+    /**
+     * ScreenRecognition-only Live Photo overload. When {@code liveView != null},
+     * hunts for a verified local/downloaded MP4 on the background caller thread
+     * and pairs it with the static cover; if MP4 is unavailable it degrades to
+     * the plain static cover payload unchanged.
+     */
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH,
+            View liveView, View coverView, int livePhotoVersion) {
+        return resolveScreenRecImageOnBg(ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH,
+                liveView, coverView, livePhotoVersion, null);
+    }
+
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH,
+            View liveView, View coverView, int livePhotoVersion, Activity activity) {
+        return resolveScreenRecImageOnBg(ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH,
+                liveView, coverView, livePhotoVersion, activity,
+                System.currentTimeMillis() + 3600L);
+    }
+
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH,
+            View liveView, View coverView, int livePhotoVersion, Activity activity,
+            long deadlineMs) {
+        return resolveScreenRecImageOnBg(ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH,
+                liveView, coverView, livePhotoVersion, activity, deadlineMs,
+                -1, -1, liveView instanceof TextureView || liveView instanceof SurfaceView);
+    }
+
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH,
+            View liveView, View coverView, int livePhotoVersion, Activity activity,
+            long deadlineMs, int adapterPosition, int currentPageIndex,
+            boolean allowBroadSearch) {
+        return resolveScreenRecImageOnBg(ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH,
+                liveView, coverView, livePhotoVersion, activity, deadlineMs,
+                adapterPosition, currentPageIndex, allowBroadSearch, null);
+    }
+
+    static ScreenRecImagePayload resolveScreenRecImageOnBg(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH,
+            View liveView, View coverView, int livePhotoVersion, Activity activity,
+            long deadlineMs, int adapterPosition, int currentPageIndex,
+            boolean allowBroadSearch, ScreenRecLivePhoto.PageModelIndex pageIndex) {
+        if (liveView == null) {
+            return resolveScreenRecImageOnBgInternal(
+                    ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH);
+        }
+        final long now = System.currentTimeMillis();
+        final long liveDeadline = Math.max(now + 1200L, Math.min(deadlineMs, now + 9000L));
+        ScreenRecLivePhoto.Mp4Source mp4 = null;
+        try {
+            mp4 = ScreenRecLivePhoto.findMp4(ctx, liveView,
+                    coverView != null ? coverView : view, activity, livePhotoVersion,
+                    liveDeadline, adapterPosition, currentPageIndex, allowBroadSearch, pageIndex);
+        } catch (Throwable t) {
+            PortalLog.w(TAG, "screenrec-live findMp4 error", t);
+        }
+
+        if (mp4 == null) {
+            // MP4 unavailable: run the unchanged original static/animated pipeline so the
+            // user never loses original-image quality for non-live (or missed-live) images.
+            long staticRemaining = deadlineMs - System.currentTimeMillis();
+            if (staticRemaining < 500L) {
+                Bitmap quick = fastBitmap != null && !fastBitmap.isRecycled() ? fastBitmap
+                        : (view != null ? captureScreenRecFastBitmap(view) : null);
+                if (quick != null) {
+                    Bitmap sw = toSoftwareBitmap(quick);
+                    if (sw != null) {
+                        return new ScreenRecImagePayload(null, null, sw, "image/png", false,
+                                sw.getWidth(), sw.getHeight(), "fast");
+                    }
+                }
+            }
+            PortalLog.i(TAG, "screenrec-live fallback static (mp4=false)");
+            return resolveScreenRecImageOnBgInternal(
+                    ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH);
+        }
+
+        View coverTarget = coverView != null ? coverView : (view != null ? view : liveView);
+        ScreenRecImagePayload cover = resolveScreenRecLiveCoverOnBg(
+                ctx, coverTarget, liveView, fastBitmap, mp4.coverUrl, mp4.coverUrls, mp4, deadlineMs);
+        if (cover == null) {
+            // Last-resort: standard pipeline for cover, still never drop static image.
+            cover = resolveScreenRecImageOnBgInternal(
+                    ctx, coverTarget, rawSeed, fastBitmap, screenRectW, screenRectH);
+        }
+
+        if (cover != null) {
+            cover.mp4Bytes = mp4.bytes;
+            cover.mp4File = mp4.file;
+            PortalLog.i(TAG, "screenrec-live payload ready coverMime=" + cover.mime
+                    + " cover=" + cover.width + "x" + cover.height
+                    + " src=" + cover.source
+                    + " mp4Bytes=" + (mp4.bytes != null ? mp4.bytes.length : mp4.file.length()));
+            return cover;
+        }
+        PortalLog.i(TAG, "screenrec-live mp4 found but no cover; fallback static");
+        return resolveScreenRecImageOnBgInternal(
+                ctx, view, rawSeed, fastBitmap, screenRectW, screenRectH);
+    }
+
+    /**
+     * High-quality still-cover resolution for a confirmed Live Photo.
+     * Prefers original-resolution cover (model cover URL -> local original file ->
+     * Fresco source URL) over low-res in-memory placeholders, and falls back to
+     * extracting frame 0 directly from the verified MP4 if no image cover exists.
+     */
+    private static ScreenRecImagePayload resolveScreenRecLiveCoverOnBg(
+            Context ctx, View coverTarget, View liveProbeView, Bitmap fastBitmap,
+            String modelCoverUrl, java.util.List<String> modelCoverUrls,
+            ScreenRecLivePhoto.Mp4Source mp4, long deadlineMs) {
+        final long maxFileBytes = 25L * 1024L * 1024L;
+        ScreenRecImagePayload bestRemoteOrFile = null;
+
+        // 2. Local original file from cover view (zero network IO, often full-resolution cache).
+        try {
+            View fileTarget = coverTarget != null ? coverTarget : liveProbeView;
+            if (fileTarget != null) {
+                Object candidate = findFileCandidate(fileTarget);
+                ScreenRecImagePayload fromCand = payloadFromFileCandidate(ctx, candidate, maxFileBytes);
+                if (fromCand != null) bestRemoteOrFile = fromCand;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 1. Build ordered high-resolution cover URL candidates (never prefer /w/360 /h/360
+        //    thumbnail transforms; include XHS imageView2-upgraded JPEG variant first).
+        java.util.List<String> coverCandidates = new java.util.ArrayList<>();
+        java.util.List<String> rawModelUrls = new java.util.ArrayList<>();
+        if (modelCoverUrls != null) rawModelUrls.addAll(modelCoverUrls);
+        if (modelCoverUrl != null && !rawModelUrls.contains(modelCoverUrl)) rawModelUrls.add(modelCoverUrl);
+        try {
+            String url = coverTarget != null ? findRemoteImageUrl(coverTarget) : null;
+            if (url != null && !rawModelUrls.contains(url)) rawModelUrls.add(url);
+        } catch (Throwable ignored) {
+        }
+        for (String u : rawModelUrls) {
+            if (u == null || !(u.startsWith("http://") || u.startsWith("https://"))) continue;
+            String hi = upgradeXhsCoverUrl(u);
+            if (hi != null && !coverCandidates.contains(hi)) coverCandidates.add(hi);
+        }
+        for (String u : rawModelUrls) {
+            if (u == null || !(u.startsWith("http://") || u.startsWith("https://"))) continue;
+            if (!isTinyThumbCoverUrl(u) && !coverCandidates.contains(u)) coverCandidates.add(u);
+        }
+        for (String u : rawModelUrls) {
+            if (u != null && !coverCandidates.contains(u)) coverCandidates.add(u);
+        }
+
+        int fetched = 0;
+        for (String u : coverCandidates) {
+            if (System.currentTimeMillis() >= deadlineMs || fetched >= 3) break;
+            if (bestRemoteOrFile != null && bestRemoteOrFile.width >= 900
+                    && bestRemoteOrFile.height >= 900) {
+                break;
+            }
+            fetched++;
+            ScreenRecImagePayload p = downloadCoverCandidate(u, 2600, "cover-model");
+            if (p != null && isBetterCover(p, bestRemoteOrFile)) {
+                bestRemoteOrFile = p;
+            }
+        }
+
+        // Accept remote/file cover if genuinely crisp (>=700px on its long side); otherwise
+        // MP4 frame-0 below (native video resolution, exact match to clip) wins.
+        if (bestRemoteOrFile != null
+                && Math.max(bestRemoteOrFile.width, bestRemoteOrFile.height) >= 700) {
+            return bestRemoteOrFile;
+        }
+
+        // 4. In-memory bitmap fallbacks (skip tiny loading icons like 312x312 when possible).
+        ScreenRecImagePayload bmpPayload = null;
+        try {
+            if (fastBitmap != null && !fastBitmap.isRecycled()
+                    && fastBitmap.getWidth() >= 64 && fastBitmap.getHeight() >= 64) {
+                Bitmap sw = toSoftwareBitmap(fastBitmap);
+                if (sw != null && !sw.isRecycled()) {
+                    bmpPayload = new ScreenRecImagePayload(null, null, sw, "image/png", false,
+                            sw.getWidth(), sw.getHeight(), "cover-bitmap");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (bmpPayload == null || bmpPayload.width < 360) {
+                View bmpTarget = coverTarget != null ? coverTarget : liveProbeView;
+                Bitmap custom = bmpTarget != null ? extractCustomBitmap(bmpTarget) : null;
+                if (custom != null && !custom.isRecycled() && custom.getWidth() >= 64) {
+                    Bitmap sw = toSoftwareBitmap(custom);
+                    ScreenRecImagePayload cp = new ScreenRecImagePayload(null, null, sw, "image/png",
+                            false, sw.getWidth(), sw.getHeight(), "cover-custom");
+                    if (isBetterCover(cp, bmpPayload)) bmpPayload = cp;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 5. Extract exact frame 0 from MP4 — guaranteed to match the video stream and
+        //    full-resolution (never a 360px thumbnail stretched into a 1080p Motion Photo).
+        Bitmap frame = extractFirstFrameFromMp4(ctx, mp4);
+        if (frame != null) {
+            ScreenRecImagePayload fp = new ScreenRecImagePayload(null, null, frame, "image/jpeg",
+                    false, frame.getWidth(), frame.getHeight(), "mp4-frame");
+            if (bestRemoteOrFile == null || isBetterCover(fp, bestRemoteOrFile)
+                    || Math.max(bestRemoteOrFile.width, bestRemoteOrFile.height) < 700) {
+                return fp;
+            }
+        }
+        if (bmpPayload != null && (bestRemoteOrFile == null || isBetterCover(bmpPayload, bestRemoteOrFile))) {
+            return bmpPayload;
+        }
+        if (bestRemoteOrFile != null) return bestRemoteOrFile;
+        if (bmpPayload != null) return bmpPayload;
+
+        // 6. Last resort: TextureView pixels.
+        try {
+            if (liveProbeView instanceof TextureView) {
+                Bitmap tb = ((TextureView) liveProbeView).getBitmap();
+                if (tb != null && !tb.isRecycled() && tb.getWidth() >= 64) {
+                    return new ScreenRecImagePayload(null, null, tb, "image/png", false,
+                            tb.getWidth(), tb.getHeight(), "texture");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isTinyThumbCoverUrl(String u) {
+        String l = u.toLowerCase(Locale.US);
+        return l.contains("/w/360") || l.contains("/h/360") || l.contains("cmt_prv");
+    }
+
+    /** Replace XHS CDN '?imageView2/...' image transform with 1920px JPEG q92 while preserving
+     * sign/t/ap/sc query params (XHS signs the path, verified against model url/original pairs). */
+    private static String upgradeXhsCoverUrl(String url) {
+        if (url == null) return null;
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0) return url;
+        String base = url.substring(0, qIdx);
+        if (base.toLowerCase(Locale.US).indexOf("xhscdn") < 0) return null;
+        String query = url.substring(qIdx + 1);
+        StringBuilder kept = new StringBuilder("imageView2/2/w/1920/format/jpg/q/92");
+        for (String part : query.split("&")) {
+            String low = part.toLowerCase(Locale.US);
+            if (low.startsWith("imageview2") || low.isEmpty()) continue;
+            kept.append('&').append(part);
+        }
+        return base + "?" + kept;
+    }
+
+    private static boolean isBetterCover(ScreenRecImagePayload a, ScreenRecImagePayload b) {
+        if (a == null) return false;
+        if (b == null) return true;
+        long pa = (long) a.width * a.height;
+        long pb = (long) b.width * b.height;
+        return pa > pb * 1.05;
+    }
+
+    private static ScreenRecImagePayload downloadCoverCandidate(String url, int timeoutMs, String source) {
+        try {
+            byte[] data = downloadScreenRecImageTight(url, 20L * 1024L * 1024L, timeoutMs);
+            if (data == null || data.length <= 32) return null;
+            String mime = CaptureTiming.detectImageMimeFromMagic(data, data.length);
+            if (mime == null) return null;
+            int[] dims = decodeBoundsOf(null, data);
+            if (dims[0] < 64 || dims[1] < 64) return null;
+            return new ScreenRecImagePayload(null, data, null, mime, false, dims[0], dims[1], source);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Bitmap extractFirstFrameFromMp4(Context ctx, ScreenRecLivePhoto.Mp4Source mp4) {
+        android.media.MediaMetadataRetriever mmr = null;
+        File tmp = null;
+        try {
+            mmr = new android.media.MediaMetadataRetriever();
+            if (mp4.file != null && mp4.file.isFile()) {
+                mmr.setDataSource(mp4.file.getAbsolutePath());
+            } else if (mp4.bytes != null && mp4.bytes.length > 0) {
+                tmp = File.createTempFile("hp_sr_frame_", ".mp4", ctx.getCacheDir());
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                    fos.write(mp4.bytes);
+                    fos.flush();
+                }
+                mmr.setDataSource(tmp.getAbsolutePath());
+            } else {
+                return null;
+            }
+            Bitmap frame = null;
+            try {
+                frame = mmr.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            } catch (Throwable ignored) {
+            }
+            if (frame == null) {
+                try {
+                    frame = mmr.getFrameAtTime();
+                } catch (Throwable ignored) {
+                }
+            }
+            return frame;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (mmr != null) {
+                try { mmr.release(); } catch (Throwable ignored) {}
+            }
+            if (tmp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
+    }
+
+    private static byte[] downloadScreenRecImageTight(String urlStr, long maxBytes, int timeoutMs) {
+        if (urlStr == null) return null;
+        final String target = urlStr;
+        final long finalMax = maxBytes;
+        final int finalTimeout = timeoutMs;
+        final java.util.concurrent.atomic.AtomicReference<java.net.HttpURLConnection> ref =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        byte[] res = ScreenRecLivePhoto.runHardTimeout(timeoutMs + 300L,
+                new java.util.concurrent.Callable<byte[]>() {
+                    @Override
+                    public byte[] call() throws Exception {
+                        java.net.HttpURLConnection conn = null;
+                        try {
+                            java.net.URL url = new java.net.URL(target);
+                            conn = (java.net.HttpURLConnection) url.openConnection();
+                            ref.set(conn);
+                            conn.setConnectTimeout((int) Math.min(2500L, Math.max(800L, finalTimeout)));
+                            conn.setReadTimeout((int) Math.min(5000L, Math.max(1500L, finalTimeout)));
+                            conn.setInstanceFollowRedirects(true);
+                            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                            int code = conn.getResponseCode();
+                            if (code < 200 || code >= 300) return null;
+                            long contentLen = conn.getContentLengthLong();
+                            if (contentLen > finalMax) return null;
+                            InputStream in = null;
+                            try {
+                                in = conn.getInputStream();
+                                return readStreamBounded(in, finalMax);
+                            } finally {
+                                if (in != null) try { in.close(); } catch (Throwable ignored) {}
+                            }
+                        } catch (Throwable ignored) {
+                            return null;
+                        } finally {
+                            if (conn != null) {
+                                try { conn.disconnect(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                });
+        if (res == null && ref.get() != null) {
+            try { ref.get().disconnect(); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
+
+    static java.util.List<String> extractScreenRecSeedUrls(Object rawSeed) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (!(rawSeed instanceof AnimatedProbeSeed)) return out;
+        try {
+            AnimatedProbeHint hint = expandAnimatedProbeHint((AnimatedProbeSeed) rawSeed);
+            if (hint == null || hint.candidateUrls.isEmpty()) return out;
+            java.util.ArrayList<AnimatedUrlCandidate> ordered = new java.util.ArrayList<>(hint.candidateUrls);
+            java.util.Collections.sort(ordered, new java.util.Comparator<AnimatedUrlCandidate>() {
+                @Override
+                public int compare(AnimatedUrlCandidate a, AnimatedUrlCandidate b) {
+                    return Integer.compare(b.mScore, a.mScore);
+                }
+            });
+            for (AnimatedUrlCandidate c : ordered) {
+                if (out.size() >= 8) break;
+                if (c.mUrl != null && (c.mUrl.startsWith("http://") || c.mUrl.startsWith("https://"))
+                        && !out.contains(c.mUrl)) {
+                    out.add(c.mUrl);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    static ScreenRecImagePayload resolveScreenRecLocalLivePayloadOnBg(
+            Context ctx, View view, View liveView, View coverView,
+            Bitmap fastBitmap, ScreenRecLivePhoto.Mp4Source localMp4,
+            java.util.List<String> coverUrls, long deadlineMs) {
+        if (localMp4 == null) return null;
+        View coverTarget = coverView != null ? coverView : (view != null ? view : liveView);
+        ScreenRecImagePayload cover = resolveScreenRecLiveCoverOnBg(
+                ctx, coverTarget, liveView, fastBitmap, localMp4.coverUrl,
+                coverUrls != null ? coverUrls : localMp4.coverUrls, localMp4, deadlineMs);
+        if (cover == null) {
+            return null;
+        }
+        cover.mp4Bytes = localMp4.bytes;
+        cover.mp4File = localMp4.file;
+        PortalLog.i(TAG, "screenrec-live local payload ready coverMime=" + cover.mime
+                + " cover=" + cover.width + "x" + cover.height
+                + " src=" + cover.source
+                + " mp4Bytes=" + (localMp4.bytes != null ? localMp4.bytes.length : localMp4.file.length()));
+        return cover;
+    }
+
+    private static AnimatedProbeHint filterHintForScreenRecAnimation(AnimatedProbeHint src) {
+        if (src == null) return null;
+        AnimatedProbeHint copy = new AnimatedProbeHint(src.packageName, src.drawableGeometry);
+        copy.candidatePaths.addAll(src.candidatePaths);
+        copy.candidateUris.addAll(src.candidateUris);
+        copy.candidateBytes.addAll(src.candidateBytes);
+        copy.hashes.addAll(src.hashes);
+        for (AnimatedUrlCandidate c : src.candidateUrls) {
+            if (c == null || c.mUrl == null) continue;
+            String lower = c.mUrl.toLowerCase(Locale.US);
+            boolean explicitAnim = lower.contains(".gif") || lower.contains("awebp")
+                    || lower.contains("animate") || lower.contains("sticker")
+                    || lower.contains("emoji") || lower.contains("heif_anim");
+            boolean staticThumb = (lower.contains("~tplv-") && lower.contains("medium-heic"))
+                    || lower.contains("sc=thumb")
+                    || lower.contains("biz_tag=aweme_comment")
+                    || lower.contains("sns-webpic")
+                    || lower.contains("sns-note-");
+            if (staticThumb && !lower.contains(".gif") && !lower.contains("animate")) {
+                continue;
+            }
+            if (explicitAnim || !lower.contains(".heic")) {
+                copy.candidateUrls.add(c);
+            }
+        }
+        return copy;
+    }
+
+    private static ScreenRecImagePayload resolveScreenRecImageOnBgInternal(
+            Context ctx, View view, Object rawSeed, Bitmap fastBitmap,
+            int screenRectW, int screenRectH) {
+        final long maxFileBytes = 25L * 1024L * 1024L;
+        AnimatedProbeHint hint = null;
+        try {
+            if (rawSeed instanceof AnimatedProbeSeed) {
+                hint = expandAnimatedProbeHint((AnimatedProbeSeed) rawSeed);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 1. Animated source first (GIF / mangled QQ GIF / animated WebP / emoji hash / geometry / animated URL).
+        //    Skip obvious static thumbnail URLs (e.g. Douyin comment .heic) to avoid wasted downloads.
+        try {
+            if (hint != null) {
+                AnimatedProbeHint animHint = filterHintForScreenRecAnimation(hint);
+                ResolvedAnimation anim = resolveAnimatedHintOnBg(ctx, animHint);
+                if (anim != null) {
+                    boolean trulyAnim = (anim.file != null && isAnimatedFile(anim.file))
+                            || (anim.bytes != null && isAnimatedHead(anim.bytes))
+                            || "image/gif".equals(anim.mime);
+                    if (trulyAnim) {
+                        String mime = !TextUtils.isEmpty(anim.mime) ? anim.mime : "image/gif";
+                        int[] dims = decodeBoundsOf(anim.file, anim.bytes);
+                        return new ScreenRecImagePayload(
+                                anim.file, anim.bytes, null, mime, true, dims[0], dims[1], "animated");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2. Local original file (zero re-encoding).
+        try {
+            if (view != null) {
+                Object candidate = findFileCandidate(view);
+                ScreenRecImagePayload fromCand = payloadFromFileCandidate(ctx, candidate, maxFileBytes);
+                if (fromCand != null) {
+                    return fromCand;
+                }
+            }
+            if (hint != null) {
+                ResolvedAnimation qqStill = resolveQqStillImage(hint);
+                if (qqStill != null) {
+                    boolean animFlag = (qqStill.file != null && isAnimatedFile(qqStill.file))
+                            || (qqStill.bytes != null && isAnimatedHead(qqStill.bytes));
+                    String mime = !TextUtils.isEmpty(qqStill.mime) ? qqStill.mime : "image/jpeg";
+                    int[] dims = decodeBoundsOf(qqStill.file, qqStill.bytes);
+                    return new ScreenRecImagePayload(
+                            qqStill.file, qqStill.bytes, null, mime, animFlag, dims[0], dims[1], "file");
+                }
+                // Check largest valid still image file across candidatePaths (Telegram / Fresco / Glide / QQ).
+                File bestFile = null;
+                String bestMime = null;
+                int bestW = 0;
+                int bestH = 0;
+                long bestPixels = 0L;
+                for (String path : hint.candidatePaths) {
+                    File f = fileFromString(path);
+                    if (f == null || !f.isFile() || !f.canRead()) continue;
+                    long len = f.length();
+                    if (len <= 32L || len > maxFileBytes) continue;
+                    byte[] head = readHeadFile(f);
+                    if (head == null) continue;
+                    String mime = CaptureTiming.detectImageMimeFromMagic(head, head.length);
+                    if (mime == null) continue;
+                    boolean animFlag = isAnimatedHead(head);
+                    if (animFlag) {
+                        int[] dims = decodeBoundsOf(f, null);
+                        return new ScreenRecImagePayload(f, null, null, mime, true, dims[0], dims[1], "animated");
+                    }
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+                    if (opts.outWidth < 64 || opts.outHeight < 64) continue;
+                    long pixels = (long) opts.outWidth * opts.outHeight;
+                    if (pixels > bestPixels) {
+                        bestPixels = pixels;
+                        bestFile = f;
+                        bestMime = mime;
+                        bestW = opts.outWidth;
+                        bestH = opts.outHeight;
+                    }
+                }
+                if (bestFile != null) {
+                    return new ScreenRecImagePayload(
+                            bestFile, null, null, bestMime, false, bestW, bestH, "file");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 3. Remote original URL (Weibo / Fresco / Lofter / Douyin / Xiaohongshu).
+        try {
+            String remoteUrl = null;
+            if (view != null) {
+                remoteUrl = findWeiboOriginalUrl(view);
+                if (remoteUrl == null) {
+                    remoteUrl = findRemoteImageUrl(view);
+                }
+            }
+            if (remoteUrl == null && hint != null && !hint.candidateUrls.isEmpty()) {
+                AnimatedUrlCandidate best = null;
+                AnimatedUrlCandidate bestNonHeic = null;
+                for (AnimatedUrlCandidate c : hint.candidateUrls) {
+                    if (c.mUrl != null && (c.mUrl.startsWith("http://") || c.mUrl.startsWith("https://"))) {
+                        if (best == null || c.mScore > best.mScore) {
+                            best = c;
+                        }
+                        if (!c.mUrl.toLowerCase(Locale.US).contains(".heic")) {
+                            if (bestNonHeic == null || c.mScore > bestNonHeic.mScore) {
+                                bestNonHeic = c;
+                            }
+                        }
+                    }
+                }
+                if (bestNonHeic != null) {
+                    remoteUrl = bestNonHeic.mUrl;
+                } else if (best != null) {
+                    remoteUrl = best.mUrl;
+                }
+            }
+            if (remoteUrl != null && (remoteUrl.startsWith("http://") || remoteUrl.startsWith("https://"))) {
+                byte[] data = downloadScreenRecImage(remoteUrl, 20L * 1024L * 1024L);
+                if (data != null && data.length > 32) {
+                    String mime = CaptureTiming.detectImageMimeFromMagic(data, data.length);
+                    if (mime != null) {
+                        boolean animFlag = isAnimatedHead(data);
+                        int[] dims = decodeBoundsOf(null, data);
+                        return new ScreenRecImagePayload(
+                                null, data, null, mime, animFlag, dims[0], dims[1], "remote");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 4. Original in-memory Bitmap fallback (only when higher-res or genuinely clean).
+        try {
+            if (fastBitmap != null && !fastBitmap.isRecycled()
+                    && fastBitmap.getWidth() >= 64 && fastBitmap.getHeight() >= 64) {
+                int bw = fastBitmap.getWidth();
+                int bh = fastBitmap.getHeight();
+                if (bw > screenRectW * 1.12f || bh > screenRectH * 1.12f || (bw >= 180 && bh >= 180)) {
+                    Bitmap sw = toSoftwareBitmap(fastBitmap);
+                    if (sw != null && !sw.isRecycled()) {
+                        return new ScreenRecImagePayload(
+                                null, null, sw, "image/png", false, sw.getWidth(), sw.getHeight(), "bitmap");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static ScreenRecImagePayload payloadFromFileCandidate(
+            Context ctx, Object candidate, long maxFileBytes) {
+        if (candidate == null) return null;
+        if (candidate instanceof File) {
+            File f = (File) candidate;
+            if (!f.isFile() || !f.canRead() || f.length() <= 32L || f.length() > maxFileBytes) {
+                return null;
+            }
+            byte[] head = readHeadFile(f);
+            if (head == null) return null;
+            boolean anim = isAnimatedHead(head);
+            String mime = anim ? sniffAnimatedBytesMime(head)
+                    : CaptureTiming.detectImageMimeFromMagic(head, head.length);
+            if (mime == null) return null;
+            int[] dims = decodeBoundsOf(f, null);
+            return new ScreenRecImagePayload(f, null, null, mime, anim, dims[0], dims[1], anim ? "animated" : "file");
+        }
+        Uri uri = null;
+        ParcelFileDescriptor directPfd = null;
+        if (candidate instanceof Uri) {
+            uri = (Uri) candidate;
+        } else if (candidate instanceof ParcelFileDescriptor) {
+            directPfd = (ParcelFileDescriptor) candidate;
+        } else if (candidate instanceof String) {
+            String value = (String) candidate;
+            if (value.startsWith("content://") || value.startsWith("file://")) {
+                uri = Uri.parse(value);
+            } else {
+                return payloadFromFileCandidate(ctx, new File(value), maxFileBytes);
+            }
+        }
+        if (uri != null && "file".equals(uri.getScheme())) {
+            File f = fileFromString(uri.toString());
+            return payloadFromFileCandidate(ctx, f, maxFileBytes);
+        }
+        ParcelFileDescriptor pfd = directPfd != null ? directPfd : openPfd(ctx, uri, null);
+        if (pfd == null) return null;
+        try {
+            byte[] data = readStreamBounded(new FileInputStream(pfd.getFileDescriptor()), maxFileBytes);
+            if (data == null || data.length <= 32) return null;
+            boolean anim = isAnimatedHead(data);
+            String mime = anim ? sniffAnimatedBytesMime(data)
+                    : CaptureTiming.detectImageMimeFromMagic(data, data.length);
+            if (mime == null) return null;
+            int[] dims = decodeBoundsOf(null, data);
+            return new ScreenRecImagePayload(null, data, null, mime, anim, dims[0], dims[1], anim ? "animated" : "file");
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try {
+                pfd.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static byte[] downloadScreenRecImage(String urlStr, long maxBytes) {
+        return downloadScreenRecImageTight(urlStr, maxBytes, 3200);
+    }
+
+    private static byte[] readStreamBounded(InputStream in, long maxBytes) throws java.io.IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        long total = 0L;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) return null;
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static int[] decodeBoundsOf(File file, byte[] bytes) {
+        int[] dims = new int[]{0, 0};
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            if (file != null && file.isFile()) {
+                BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+            } else if (bytes != null && bytes.length > 0) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            }
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                dims[0] = opts.outWidth;
+                dims[1] = opts.outHeight;
+            }
+        } catch (Throwable ignored) {
+        }
+        return dims;
+    }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-

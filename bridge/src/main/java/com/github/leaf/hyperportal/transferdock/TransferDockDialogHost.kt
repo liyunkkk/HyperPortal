@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.runtime.Composable
@@ -92,11 +93,14 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Copy
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Share
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Edit
+import top.yukonga.miuix.kmp.icon.symbol.Share
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
@@ -116,6 +120,7 @@ class TransferDockDialogHost(private val context: Context) {
 
     fun showItemOptions(
         item: TransferDockItem,
+        onEdit: Runnable?,
         onCopy: Runnable,
         onShare: Runnable,
         onDelete: Runnable,
@@ -123,15 +128,19 @@ class TransferDockDialogHost(private val context: Context) {
         val isImage = item.type == TransferDockItem.TYPE_IMAGE
         val title = if (isImage) null else item.title.ifBlank { "中转站" }
         val summary = if (isImage) null else item.detail.takeIf { it.isNotBlank() }
+        val actions = buildList {
+            if (onEdit != null) {
+                add(DialogAction("编辑", MiuixIcons.Symbol.Edit) { onEdit.run() })
+            }
+            add(DialogAction("复制", MiuixIcons.Symbol.Copy) { onCopy.run() })
+            add(DialogAction("分享", MiuixIcons.Symbol.Share) { onShare.run() })
+            add(DialogAction("删除", MiuixIcons.Symbol.Delete) { onDelete.run() })
+        }
         show(
             title = title,
             summary = summary,
             previewItem = if (isImage) item else null,
-            actions = listOf(
-                DialogAction("复制", MiuixIcons.Copy) { onCopy.run() },
-                DialogAction("分享", MiuixIcons.Share) { onShare.run() },
-                DialogAction("删除", MiuixIcons.Delete) { onDelete.run() },
-            ),
+            actions = actions,
         )
     }
 
@@ -255,7 +264,7 @@ class TransferDockDialogHost(private val context: Context) {
 
 private data class DialogAction(
     val title: String,
-    val icon: ImageVector,
+    val icon: VariableSymbol,
     val onClick: () -> Unit,
 )
 
@@ -355,10 +364,12 @@ private fun TransferDockActionDialog(
                                 },
                                 startAction = {
                                     Icon(
-                                        imageVector = action.icon,
+                                        painter = rememberSymbolPainter(action.icon),
                                         contentDescription = null,
                                         tint = MiuixTheme.colorScheme.onSurface,
-                                        modifier = Modifier.padding(end = 16.dp),
+                                        modifier = Modifier
+                                            .padding(end = 16.dp)
+                                            .size(24.dp),
                                     )
                                 },
                                 insideMargin = PaddingValues(horizontal = 24.dp, vertical = 12.dp),

@@ -1,6 +1,6 @@
 package com.github.leaf.hyperportal.bigbang
 
-import android.util.Log
+import com.github.leaf.hyperportal.util.PortalLog as Log
 
 import android.animation.Animator
 import android.animation.AnimatorSet

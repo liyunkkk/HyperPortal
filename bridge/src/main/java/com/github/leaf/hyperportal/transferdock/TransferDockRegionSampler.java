@@ -5,7 +5,7 @@ import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 import android.view.AttachedSurfaceControl;
 import android.view.Display;
 import android.view.SurfaceControl;
@@ -75,7 +75,7 @@ final class TransferDockRegionSampler {
             try {
                 mUnregisterMethod.invoke(null, mListener);
             } catch (Throwable t) {
-                Log.w(TAG, "unregister sampling failed", t);
+                PortalLog.w(TAG, "unregister sampling failed", t);
             }
         }
         mRegistered = false;
@@ -130,11 +130,11 @@ final class TransferDockRegionSampler {
 
             mRegisterMethod.invoke(null, mListener, Display.DEFAULT_DISPLAY, stopLayer, mSamplingRect);
             mRegistered = true;
-            Log.i(TAG, "region sampling registered rect=" + mSamplingRect);
+            PortalLog.i(TAG, "region sampling registered rect=" + mSamplingRect);
         } catch (Throwable t) {
             if (!mLoggedFailure) {
                 mLoggedFailure = true;
-                Log.w(TAG, "region sampling unavailable", t);
+                PortalLog.w(TAG, "region sampling unavailable", t);
             }
             retry();
         }
@@ -190,7 +190,7 @@ final class TransferDockRegionSampler {
             }
         } catch (Throwable t) {
             if (!mLoggedFailure) {
-                Log.w(TAG, "surface control lookup failed", t);
+                PortalLog.w(TAG, "surface control lookup failed", t);
             }
         }
         return null;

@@ -16,9 +16,11 @@ import android.os.Looper;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -58,6 +60,99 @@ public final class AicrOcrClient {
     public static Request recognize(Context context, Bitmap bitmap, Callback callback) {
         return recognizeWithLines(context, bitmap, (result, error) ->
                 callback.onComplete(result == null ? null : result.text, error));
+    }
+
+    /**
+     * Full-screen recognition helper: scales {@code fullBitmap} down so its long
+     * edge is at most {@code maxEdge} (without recycling {@code fullBitmap}),
+     * runs AICR V2 OCR, and maps line/char/entity coordinates back into the
+     * original {@code fullBitmap} pixel space.
+     */
+    public static Request recognizeForScreenRec(Context context, Bitmap fullBitmap,
+                                                int maxEdge, ResultCallback callback) {
+        if (fullBitmap == null || fullBitmap.isRecycled()) {
+            MAIN.post(() -> callback.onComplete(null, new IOException("截图无效或已释放")));
+            return null;
+        }
+        int origW = fullBitmap.getWidth();
+        int origH = fullBitmap.getHeight();
+        int safeMaxEdge = Math.max(480, maxEdge);
+        Bitmap input = fullBitmap;
+        boolean ownsInput = false;
+        if (Math.max(origW, origH) > safeMaxEdge) {
+            float scale = (float) safeMaxEdge / Math.max(origW, origH);
+            int dstW = Math.max(1, Math.round(origW * scale));
+            int dstH = Math.max(1, Math.round(origH * scale));
+            Bitmap scaled = Bitmap.createScaledBitmap(fullBitmap, dstW, dstH, true);
+            if (scaled != fullBitmap) {
+                input = scaled;
+                ownsInput = true;
+            }
+        }
+        final Bitmap tempBitmap = ownsInput ? input : null;
+        final float scaleX = (float) origW / input.getWidth();
+        final float scaleY = (float) origH / input.getHeight();
+        final boolean needRescale = Math.abs(scaleX - 1f) > 1e-4f || Math.abs(scaleY - 1f) > 1e-4f;
+        return recognizeWithLines(context, input, (result, error) -> {
+            if (tempBitmap != null && !tempBitmap.isRecycled()) {
+                tempBitmap.recycle();
+            }
+            if (error != null || result == null) {
+                callback.onComplete(null, error);
+                return;
+            }
+            callback.onComplete(
+                    needRescale
+                            ? scaleResult(result, scaleX, scaleY, origW, origH)
+                            : new AicrOcrResult(result.text, result.lines, result.entities, origW, origH),
+                    null);
+        });
+    }
+
+    private static AicrOcrResult scaleResult(AicrOcrResult src, float sx, float sy,
+                                             int origW, int origH) {
+        List<AicrOcrResult.Line> lines = new ArrayList<>(src.lines.size());
+        for (AicrOcrResult.Line line : src.lines) {
+            List<AicrOcrResult.CharBox> chars = new ArrayList<>(line.chars.size());
+            for (AicrOcrResult.CharBox ch : line.chars) {
+                chars.add(new AicrOcrResult.CharBox(
+                        ch.text,
+                        scalePoints(ch.polygon, sx, sy),
+                        scalePoints(ch.box, sx, sy),
+                        ch.confidence));
+            }
+            lines.add(new AicrOcrResult.Line(
+                    line.text,
+                    scalePoints(line.polygon, sx, sy),
+                    scalePoints(line.box, sx, sy),
+                    line.lineId,
+                    line.paragraphIndex,
+                    line.confidence,
+                    chars));
+        }
+        List<AicrOcrResult.Entity> entities = new ArrayList<>(src.entities.size());
+        for (AicrOcrResult.Entity e : src.entities) {
+            entities.add(new AicrOcrResult.Entity(
+                    e.text,
+                    e.type,
+                    e.lineId,
+                    e.start,
+                    e.end,
+                    scalePoints(e.polygon, sx, sy),
+                    scalePoints(e.box, sx, sy)));
+        }
+        return new AicrOcrResult(src.text, lines, entities, origW, origH);
+    }
+
+    private static float[] scalePoints(float[] pts, float sx, float sy) {
+        if (pts == null) {
+            return null;
+        }
+        float[] out = new float[pts.length];
+        for (int i = 0; i < pts.length; i++) {
+            out[i] = pts[i] * ((i & 1) == 0 ? sx : sy);
+        }
+        return out;
     }
 
     public static Request recognizeWithLines(Context context, Bitmap bitmap,
@@ -238,7 +333,7 @@ public final class AicrOcrClient {
             } catch (IOException | RemoteException | RuntimeException error) {
                 failure = error instanceof IOException ? error
                         : new IOException("AICR " + stage + "失败：" + error.getMessage(), error);
-                Log.w(TAG, "failed at " + stage, error);
+                PortalLog.w(TAG, "failed at " + stage, error);
             } catch (Throwable error) {
                 failure = new IOException("AICR 图片处理失败", error);
             } finally {
@@ -246,7 +341,7 @@ public final class AicrOcrClient {
                     try {
                         release(service, address);
                     } catch (Throwable error) {
-                        Log.w(TAG, "unable to release AICR connection", error);
+                        PortalLog.w(TAG, "unable to release AICR connection", error);
                         if (failure == null) {
                             failure = new IOException("AICR 连接未能正常释放，请稍后重试", error);
                         } else {
@@ -268,7 +363,7 @@ public final class AicrOcrClient {
         }
 
         private void trace(String state) {
-            Log.i(TAG, "stage=" + state + " elapsed_ms="
+            PortalLog.i(TAG, "stage=" + state + " elapsed_ms="
                     + (SystemClock.elapsedRealtime() - startedAt));
         }
 
@@ -282,7 +377,7 @@ public final class AicrOcrClient {
                 try {
                     context.unbindService(connection);
                 } catch (RuntimeException error) {
-                    Log.w(TAG, "unable to unbind AICR", error);
+                    PortalLog.w(TAG, "unable to unbind AICR", error);
                     if (failure == null) {
                         failure = new IOException("AICR 连接清理失败", error);
                     } else {
@@ -318,7 +413,7 @@ public final class AicrOcrClient {
                     data.enforceInterface(CALLBACK);
                     if (code == 1) {
                         data.readStrongBinder();
-                        Log.i(TAG, "model download callback; no automatic retry");
+                        PortalLog.i(TAG, "model download callback; no automatic retry");
                     } else {
                         data.readString();
                         data.readLong();

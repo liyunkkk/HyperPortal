@@ -163,14 +163,14 @@ public class TransferDockCapsuleView extends FrameLayout {
             mBlurSetColor.invoke(mLocalBlurDrawable, Color.TRANSPARENT);
             mLocalBlurDrawable.invalidateSelf();
             applyCapsuleBackground();
-            android.util.Log.i("TransferDockCapsule", "local BackgroundBlurDrawable installed");
+            com.github.leaf.hyperportal.util.PortalLog.i("TransferDockCapsule", "local BackgroundBlurDrawable installed");
         } catch (Throwable t) {
             mLocalBlurDrawable = null;
             mBlurSetRadius = null;
             mBlurSetCorner = null;
             mBlurSetColor = null;
             applyCapsuleBackground();
-            android.util.Log.w("TransferDockCapsule", "local blur unavailable", t);
+            com.github.leaf.hyperportal.util.PortalLog.w("TransferDockCapsule", "local blur unavailable", t);
         }
     }
 

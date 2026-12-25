@@ -11,7 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
-import android.util.Log
+import com.github.leaf.hyperportal.util.PortalLog as Log
 import android.widget.FrameLayout
 import android.widget.Toast
 
@@ -127,7 +127,14 @@ class ShareProxyActivity : Activity() {
                 finishAndRemoveTask()
                 return
             }
-            startActivity(share)
+            val options = intent.getBundleExtra(PortalShareContract.EXTRA_TARGET_OPTIONS)
+            val requestedFreeform = intent.getBooleanExtra(PortalShareContract.EXTRA_TARGET_FREEFORM, false)
+            val launchedWithOptions = com.github.leaf.hyperportal.util.PortalTargetLauncher.start(
+                this, share, options,
+            )
+            if (requestedFreeform && !launchedWithOptions) {
+                Toast.makeText(this, "小窗不可用，已普通打开", Toast.LENGTH_SHORT).show()
+            }
         } catch (error: Throwable) {
             Log.w(TAG, "start share failed target=$target", error)
             Toast.makeText(this, "无法分享图片", Toast.LENGTH_SHORT).show()

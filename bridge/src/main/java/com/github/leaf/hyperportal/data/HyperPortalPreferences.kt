@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.github.leaf.hyperportal.util.PortalLog
 
 object HyperPortalPreferences {
     const val ACTION_CONFIG_CHANGED = "com.github.leaf.hyperportal.ACTION_CONFIG_CHANGED"
@@ -12,6 +13,9 @@ object HyperPortalPreferences {
 
     const val KEY_MASTER_SWITCH = "master_switch"
     const val DEFAULT_MASTER_SWITCH = true
+
+    const val KEY_LOG_LEVEL = PortalLog.KEY_LOG_LEVEL
+    const val DEFAULT_LOG_LEVEL = PortalLog.DEFAULT_LEVEL
 
     const val KEY_DRAG_GLOW_ENABLED = "drag_glow_enabled"
     const val DEFAULT_DRAG_GLOW_ENABLED = true
@@ -22,7 +26,11 @@ object HyperPortalPreferences {
     const val KEY_EDGE_SCROLL_MARGIN = "edge_scroll_margin"
     const val DEFAULT_EDGE_SCROLL_MARGIN = 86
     const val MIN_EDGE_SCROLL_MARGIN = 40
-    const val MAX_EDGE_SCROLL_MARGIN = 140
+    const val DEFAULT_MAX_EDGE_SCROLL_MARGIN = 140
+    const val MAX_EDGE_SCROLL_MARGIN = 450
+
+    const val KEY_EXPAND_EDGE_SCROLL_RANGE = "expand_edge_scroll_range"
+    const val DEFAULT_EXPAND_EDGE_SCROLL_RANGE = false
 
     const val KEY_LONG_PRESS_DURATION = "long_press_duration"
     const val DEFAULT_LONG_PRESS_DURATION = 800
@@ -60,6 +68,7 @@ object HyperPortalPreferences {
     const val KEY_TRIGGER_POSITION = "trigger_position"
     const val POSITION_BOTTOM = "bottom"
     const val POSITION_RIGHT = "right"
+    const val POSITION_BOTH = "both"
     const val POSITION_TOP = "top"
     const val DEFAULT_TRIGGER_POSITION = POSITION_BOTTOM
     const val KEY_TRANSFER_DOCK_ISLAND = "transfer_dock_island"
@@ -75,6 +84,9 @@ object HyperPortalPreferences {
     const val KEY_PRELOAD_TEXT_SEGMENTER = "preload_text_segmenter"
     const val DEFAULT_PRELOAD_TEXT_SEGMENTER = true
 
+    const val KEY_TARGET_FREEFORM = "target_freeform"
+    const val DEFAULT_TARGET_FREEFORM = false
+
     const val KEY_TARGET_LIMIT = "target_limit"
     const val DEFAULT_TARGET_LIMIT = 15
     const val MIN_TARGET_LIMIT = 3
@@ -87,10 +99,28 @@ object HyperPortalPreferences {
     const val DEFAULT_DEDUPLICATE_APP_TARGETS = true
     const val KEY_ENABLE_QR_SCAN = "enable_qr_scan"
     const val DEFAULT_ENABLE_QR_SCAN = true
+    const val KEY_ENABLE_SMART_RECOGNIZE = "enable_smart_recognize"
+    const val DEFAULT_ENABLE_SMART_RECOGNIZE = true
     const val KEY_TARGET_USAGE_PREFIX = "target_usage_"
 
+    const val KEY_SCREENREC_SHORTCUT_DELAY_MS = "screenrec_shortcut_delay_ms"
+    const val DEFAULT_SCREENREC_SHORTCUT_DELAY_MS = 350
+    const val KEY_SCREENREC_TILE_DELAY_MS = "screenrec_tile_delay_ms"
+    const val DEFAULT_SCREENREC_TILE_DELAY_MS = 450
+    const val KEY_SCREENREC_OUTER_BLUR = "screenrec_outer_blur"
+    const val DEFAULT_SCREENREC_OUTER_BLUR = true
+    const val KEY_SCREENREC_NAV_LONG_PRESS = "screenrec_nav_long_press"
+    const val DEFAULT_SCREENREC_NAV_LONG_PRESS = false
+    const val KEY_SCREENREC_NAV_DOUBLE_CLICK = "screenrec_nav_double_click"
+    const val DEFAULT_SCREENREC_NAV_DOUBLE_CLICK = false
+
+    const val KEY_BIGBANG_STYLE = "bigbang_style"
+    const val BIGBANG_STYLE_GLASS = "glass"
+    const val BIGBANG_STYLE_CLASSIC = "classic"
+    const val DEFAULT_BIGBANG_STYLE = BIGBANG_STYLE_GLASS
+
     private const val KEY_PREFS_VERSION = "prefs_schema_version"
-    private const val CURRENT_PREFS_VERSION = 2
+    private const val CURRENT_PREFS_VERSION = 3
 
     val DEFAULT_PINNED_TARGETS = listOf(
         "builtin:copy",
@@ -98,24 +128,28 @@ object HyperPortalPreferences {
         "builtin:segment",
         "builtin:share",
         "builtin:search",
+        "builtin:smart",
     )
 
     private fun ensureMigrated(prefs: SharedPreferences) {
         val version = prefs.getInt(KEY_PREFS_VERSION, 1)
-        if (version < CURRENT_PREFS_VERSION) {
-            val pinned = prefs.getStringSet(KEY_TARGET_PINNED, null)?.toMutableSet()
-            val hidden = prefs.getStringSet(KEY_TARGET_HIDDEN, emptySet())?.toSet() ?: emptySet()
-            if (pinned != null) {
-                if (!pinned.contains("builtin:share") && !hidden.contains("builtin:share")) {
+        if (version >= CURRENT_PREFS_VERSION) {
+            return
+        }
+        val pinned = prefs.getStringSet(KEY_TARGET_PINNED, null)?.toMutableSet()
+        val hidden = prefs.getStringSet(KEY_TARGET_HIDDEN, emptySet())?.toSet() ?: emptySet()
+        if (pinned != null) {
+            val orderText = prefs.getString(KEY_TARGET_ORDER, null)
+            val order = if (orderText != null) {
+                orderText.split('\u0001').filter { it.isNotBlank() }.toMutableList()
+            } else {
+                DEFAULT_PINNED_TARGETS.toMutableList()
+            }
+            if (version < 2 && !hidden.contains("builtin:share")) {
+                if (!pinned.contains("builtin:share")) {
                     pinned.add("builtin:share")
                 }
-                val orderText = prefs.getString(KEY_TARGET_ORDER, null)
-                val order = if (orderText != null) {
-                    orderText.split('\u0001').filter { it.isNotBlank() }.toMutableList()
-                } else {
-                    DEFAULT_PINNED_TARGETS.toMutableList()
-                }
-                if (!order.contains("builtin:share") && !hidden.contains("builtin:share")) {
+                if (!order.contains("builtin:share")) {
                     val searchIdx = order.indexOf("builtin:search")
                     if (searchIdx >= 0) {
                         order.add(searchIdx, "builtin:share")
@@ -123,19 +157,28 @@ object HyperPortalPreferences {
                         order.add("builtin:share")
                     }
                 }
-                prefs.edit {
-                    putStringSet(KEY_TARGET_PINNED, pinned)
-                    putString(KEY_TARGET_ORDER, order.joinToString("\u0001"))
-                    putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION)
-                }
-            } else {
-                prefs.edit { putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION) }
             }
+            if (version < 3 && !hidden.contains("builtin:smart")) {
+                if (!pinned.contains("builtin:smart")) {
+                    pinned.add("builtin:smart")
+                }
+                if (!order.contains("builtin:smart")) {
+                    order.add("builtin:smart")
+                }
+            }
+            prefs.edit {
+                putStringSet(KEY_TARGET_PINNED, pinned)
+                putString(KEY_TARGET_ORDER, order.joinToString("\u0001"))
+                putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION)
+            }
+        } else {
+            prefs.edit { putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION) }
         }
     }
 
     data class Config(
         val masterSwitch: Boolean,
+        val logLevel: Int,
         val dragGlowEnabled: Boolean,
         val landscapeTrigger: Boolean,
         val edgeScrollMargin: Int,
@@ -151,13 +194,17 @@ object HyperPortalPreferences {
         val transferDockIsland: Boolean,
         val blacklist: Set<String>,
         val preloadTextSegmenter: Boolean,
+        val targetFreeform: Boolean,
         val targetLimit: Int,
         val pinnedTargetKeys: Set<String>,
         val pinnedTargetOrder: List<String>,
         val hiddenTargetKeys: Set<String>,
         val deduplicateAppTargets: Boolean,
         val enableQrScan: Boolean,
+        val enableSmartRecognize: Boolean,
         val targetUsage: Map<String, Int>,
+        val screenRecNavLongPress: Boolean = DEFAULT_SCREENREC_NAV_LONG_PRESS,
+        val screenRecNavDoubleClick: Boolean = DEFAULT_SCREENREC_NAV_DOUBLE_CLICK,
     )
 
     fun getPrefs(context: Context): SharedPreferences {
@@ -178,6 +225,7 @@ object HyperPortalPreferences {
             orderText.split('\u0001').filter { it.isNotBlank() }
         }
         val enableQrScan = prefs.getBoolean(KEY_ENABLE_QR_SCAN, DEFAULT_ENABLE_QR_SCAN)
+        val enableSmartRecognize = prefs.getBoolean(KEY_ENABLE_SMART_RECOGNIZE, DEFAULT_ENABLE_SMART_RECOGNIZE)
         val usage = buildMap {
             for ((key, value) in prefs.all) {
                 if (key.startsWith(KEY_TARGET_USAGE_PREFIX) && value is Int) {
@@ -187,6 +235,7 @@ object HyperPortalPreferences {
         }
         return Config(
             masterSwitch = prefs.getBoolean(KEY_MASTER_SWITCH, DEFAULT_MASTER_SWITCH),
+            logLevel = PortalLog.normalizeLevel(prefs.getInt(KEY_LOG_LEVEL, DEFAULT_LOG_LEVEL)),
             dragGlowEnabled = prefs.getBoolean(KEY_DRAG_GLOW_ENABLED, DEFAULT_DRAG_GLOW_ENABLED),
             landscapeTrigger = prefs.getBoolean(KEY_LANDSCAPE_TRIGGER, DEFAULT_LANDSCAPE_TRIGGER),
             edgeScrollMargin = prefs.getInt(KEY_EDGE_SCROLL_MARGIN, DEFAULT_EDGE_SCROLL_MARGIN),
@@ -213,6 +262,7 @@ object HyperPortalPreferences {
                 KEY_PRELOAD_TEXT_SEGMENTER,
                 DEFAULT_PRELOAD_TEXT_SEGMENTER,
             ),
+            targetFreeform = prefs.getBoolean(KEY_TARGET_FREEFORM, DEFAULT_TARGET_FREEFORM),
             targetLimit = prefs.getInt(KEY_TARGET_LIMIT, DEFAULT_TARGET_LIMIT)
                 .coerceIn(MIN_TARGET_LIMIT, MAX_TARGET_LIMIT),
             pinnedTargetKeys = pinned,
@@ -223,7 +273,16 @@ object HyperPortalPreferences {
                 DEFAULT_DEDUPLICATE_APP_TARGETS,
             ),
             enableQrScan = enableQrScan,
+            enableSmartRecognize = enableSmartRecognize,
             targetUsage = usage,
+            screenRecNavLongPress = prefs.getBoolean(
+                KEY_SCREENREC_NAV_LONG_PRESS,
+                DEFAULT_SCREENREC_NAV_LONG_PRESS,
+            ),
+            screenRecNavDoubleClick = prefs.getBoolean(
+                KEY_SCREENREC_NAV_DOUBLE_CLICK,
+                DEFAULT_SCREENREC_NAV_DOUBLE_CLICK,
+            ),
         )
     }
 
@@ -232,8 +291,20 @@ object HyperPortalPreferences {
         notifyChanged(context)
     }
 
+    fun setEnableSmartRecognize(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_ENABLE_SMART_RECOGNIZE, enabled) }
+        notifyChanged(context)
+    }
+
     fun setMasterSwitch(context: Context, enabled: Boolean) {
         getPrefs(context).edit { putBoolean(KEY_MASTER_SWITCH, enabled) }
+        notifyChanged(context)
+    }
+
+    fun setLogLevel(context: Context, level: Int) {
+        val normalized = PortalLog.normalizeLevel(level)
+        getPrefs(context).edit { putInt(KEY_LOG_LEVEL, normalized) }
+        PortalLog.setLevel(normalized)
         notifyChanged(context)
     }
 
@@ -293,7 +364,7 @@ object HyperPortalPreferences {
 
     fun setTriggerPosition(context: Context, position: String) {
         val validPosition = when (position) {
-            POSITION_RIGHT, POSITION_TOP -> position
+            POSITION_RIGHT, POSITION_BOTH, POSITION_TOP -> position
             else -> POSITION_BOTTOM
         }
         getPrefs(context).edit { putString(KEY_TRIGGER_POSITION, validPosition) }
@@ -325,6 +396,11 @@ object HyperPortalPreferences {
 
     fun setPreloadTextSegmenter(context: Context, enabled: Boolean) {
         getPrefs(context).edit { putBoolean(KEY_PRELOAD_TEXT_SEGMENTER, enabled) }
+        notifyChanged(context)
+    }
+
+    fun setTargetFreeform(context: Context, enabled: Boolean) {
+        getPrefs(context).edit { putBoolean(KEY_TARGET_FREEFORM, enabled) }
         notifyChanged(context)
     }
 
@@ -414,6 +490,68 @@ object HyperPortalPreferences {
         notifyChanged(context)
     }
 
+    fun getScreenRecShortcutDelayMs(context: Context): Long =
+        getPrefs(context)
+            .getInt(KEY_SCREENREC_SHORTCUT_DELAY_MS, DEFAULT_SCREENREC_SHORTCUT_DELAY_MS)
+            .coerceIn(0, 1000)
+            .toLong()
+
+    fun setScreenRecShortcutDelayMs(context: Context, delayMs: Int) {
+        getPrefs(context).edit {
+            putInt(KEY_SCREENREC_SHORTCUT_DELAY_MS, delayMs.coerceIn(0, 1000))
+        }
+    }
+
+    fun getScreenRecTileDelayMs(context: Context): Long =
+        getPrefs(context)
+            .getInt(KEY_SCREENREC_TILE_DELAY_MS, DEFAULT_SCREENREC_TILE_DELAY_MS)
+            .coerceIn(100, 1200)
+            .toLong()
+
+    fun setScreenRecTileDelayMs(context: Context, delayMs: Int) {
+        getPrefs(context).edit {
+            putInt(KEY_SCREENREC_TILE_DELAY_MS, delayMs.coerceIn(100, 1200))
+        }
+    }
+
+    fun getScreenRecOuterBlurEnabled(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_SCREENREC_OUTER_BLUR, DEFAULT_SCREENREC_OUTER_BLUR)
+
+    fun setScreenRecOuterBlurEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit {
+            putBoolean(KEY_SCREENREC_OUTER_BLUR, enabled)
+        }
+    }
+
+    fun getScreenRecNavLongPress(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_SCREENREC_NAV_LONG_PRESS, DEFAULT_SCREENREC_NAV_LONG_PRESS)
+
+    fun setScreenRecNavLongPress(context: Context, enabled: Boolean) {
+        getPrefs(context).edit {
+            putBoolean(KEY_SCREENREC_NAV_LONG_PRESS, enabled)
+        }
+        notifyChanged(context)
+    }
+
+    fun getScreenRecNavDoubleClick(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_SCREENREC_NAV_DOUBLE_CLICK, DEFAULT_SCREENREC_NAV_DOUBLE_CLICK)
+
+    fun setScreenRecNavDoubleClick(context: Context, enabled: Boolean) {
+        getPrefs(context).edit {
+            putBoolean(KEY_SCREENREC_NAV_DOUBLE_CLICK, enabled)
+        }
+        notifyChanged(context)
+    }
+
+    fun getExpandEdgeScrollRange(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_EXPAND_EDGE_SCROLL_RANGE, DEFAULT_EXPAND_EDGE_SCROLL_RANGE)
+
+    fun setExpandEdgeScrollRange(context: Context, enabled: Boolean) {
+        getPrefs(context).edit {
+            putBoolean(KEY_EXPAND_EDGE_SCROLL_RANGE, enabled)
+        }
+    }
+
     fun toggleBlacklistPackage(context: Context, packageName: String): Boolean {
         val current = getConfig(context).blacklist.toMutableSet()
         val isAdded: Boolean
@@ -445,6 +583,16 @@ object HyperPortalPreferences {
         }
     }
 
+    fun getBigBangStyle(context: Context): String {
+        val raw = getPrefs(context).getString(KEY_BIGBANG_STYLE, DEFAULT_BIGBANG_STYLE)
+        return if (raw == BIGBANG_STYLE_CLASSIC) BIGBANG_STYLE_CLASSIC else BIGBANG_STYLE_GLASS
+    }
+
+    fun setBigBangStyle(context: Context, style: String) {
+        val normalized = if (style == BIGBANG_STYLE_CLASSIC) BIGBANG_STYLE_CLASSIC else BIGBANG_STYLE_GLASS
+        getPrefs(context).edit { putString(KEY_BIGBANG_STYLE, normalized) }
+    }
+
     private fun notifyChanged(context: Context) {
         try {
             val intent = buildConfigIntent(context) ?: return
@@ -464,6 +612,7 @@ object HyperPortalPreferences {
             val cfg = getConfig(context)
             val intent = Intent(ACTION_CONFIG_CHANGED)
             intent.putExtra(KEY_MASTER_SWITCH, cfg.masterSwitch)
+            intent.putExtra(KEY_LOG_LEVEL, cfg.logLevel)
             intent.putExtra(KEY_DRAG_GLOW_ENABLED, cfg.dragGlowEnabled)
             intent.putExtra(KEY_LANDSCAPE_TRIGGER, cfg.landscapeTrigger)
             intent.putExtra(KEY_EDGE_SCROLL_MARGIN, cfg.edgeScrollMargin)
@@ -477,9 +626,13 @@ object HyperPortalPreferences {
             intent.putExtra(KEY_TRIGGER_POSITION, cfg.triggerPosition)
             intent.putExtra(KEY_ISLAND_HOVER_DURATION, cfg.islandHoverDuration)
             intent.putExtra(KEY_TRANSFER_DOCK_ISLAND, cfg.transferDockIsland)
+            intent.putExtra(KEY_TARGET_FREEFORM, cfg.targetFreeform)
             intent.putExtra(KEY_TARGET_LIMIT, cfg.targetLimit)
             intent.putExtra(KEY_DEDUPLICATE_APP_TARGETS, cfg.deduplicateAppTargets)
             intent.putExtra(KEY_ENABLE_QR_SCAN, cfg.enableQrScan)
+            intent.putExtra(KEY_ENABLE_SMART_RECOGNIZE, cfg.enableSmartRecognize)
+            intent.putExtra(KEY_SCREENREC_NAV_LONG_PRESS, cfg.screenRecNavLongPress)
+            intent.putExtra(KEY_SCREENREC_NAV_DOUBLE_CLICK, cfg.screenRecNavDoubleClick)
             intent.putStringArrayListExtra("gesture_blacklist", ArrayList(cfg.blacklist))
             intent.putStringArrayListExtra("target_pinned", ArrayList(cfg.pinnedTargetKeys))
             intent.putStringArrayListExtra("target_order", ArrayList(cfg.pinnedTargetOrder))

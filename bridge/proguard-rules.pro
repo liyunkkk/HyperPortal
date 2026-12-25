@@ -17,7 +17,13 @@
 -keep class com.github.leaf.hyperportal.ui.MainActivity { *; }
 -keep class com.github.leaf.hyperportal.ui.BlacklistActivity { *; }
 -keep class com.github.leaf.hyperportal.ui.TargetSettingsActivity { *; }
+-keep class com.github.leaf.hyperportal.ui.OpenSourceLicensesActivity { *; }
 -keep class com.github.leaf.hyperportal.bigbang.TextSegmentationActivity { *; }
+-keep class com.github.leaf.hyperportal.screenrec.ScreenRecognitionTriggerActivity { *; }
+-keep class com.github.leaf.hyperportal.screenrec.ScreenRecognitionActivity { *; }
+-keep class com.github.leaf.hyperportal.screenrec.ScreenRecognitionTileService { *; }
+-keep class com.github.leaf.hyperportal.screenrec.ScreenRecFileProvider { *; }
+-keep class com.github.leaf.hyperportal.screenrec.ScreenCaptureSessionStore { *; }
 
 # Custom views inflated from res/layout/boom_activity_layout.xml by class name.
 -keep class com.github.leaf.hyperportal.bigbang.CustomScrollView { *; }

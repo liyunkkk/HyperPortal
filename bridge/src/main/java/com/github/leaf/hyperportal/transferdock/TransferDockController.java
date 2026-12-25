@@ -10,7 +10,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
-import android.util.Log;
+import com.github.leaf.hyperportal.util.PortalLog;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -155,7 +155,7 @@ public class TransferDockController {
         try {
             return mWindowManager.isCrossWindowBlurEnabled();
         } catch (Throwable t) {
-            Log.w(TAG, "isCrossWindowBlurEnabled failed", t);
+            PortalLog.w(TAG, "isCrossWindowBlurEnabled failed", t);
             return false;
         }
     }
@@ -174,7 +174,7 @@ public class TransferDockController {
             mWindowManager.addCrossWindowBlurEnabledListener(mBlurEnabledListener);
             mBlurListenerRegistered = true;
         } catch (Throwable t) {
-            Log.w(TAG, "addCrossWindowBlurEnabledListener failed", t);
+            PortalLog.w(TAG, "addCrossWindowBlurEnabledListener failed", t);
         }
     }
 
@@ -188,7 +188,7 @@ public class TransferDockController {
             params.setBlurBehindRadius(0);
             params.flags &= ~WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
         } catch (Throwable t) {
-            Log.w(TAG, "clear native blur failed", t);
+            PortalLog.w(TAG, "clear native blur failed", t);
         }
     }
 
@@ -252,9 +252,9 @@ public class TransferDockController {
 
                 int totalCount = TransferDockManager.getInstance(mContext).getItemCount();
                 mCapsuleView.showSavedItem(item, totalCount);
-                Log.i(TAG, "TransferDock capsule displayed: " + item.getTitle());
+                PortalLog.i(TAG, "TransferDock capsule displayed: " + item.getTitle());
             } catch (Throwable t) {
-                Log.w(TAG, "showCapsule failed", t);
+                PortalLog.w(TAG, "showCapsule failed", t);
             }
         });
     }
@@ -329,9 +329,9 @@ public class TransferDockController {
                 mWindowManager.updateViewLayout(mFloatBarView, mFloatBarParams);
             }
             mFloatBarView.setVisibility(View.VISIBLE);
-            Log.i(TAG, "TransferDock FloatBar handle displayed");
+            PortalLog.i(TAG, "TransferDock FloatBar handle displayed");
         } catch (Throwable t) {
-            Log.w(TAG, "showFloatBar failed", t);
+            PortalLog.w(TAG, "showFloatBar failed", t);
         }
     }
 
@@ -382,7 +382,7 @@ public class TransferDockController {
             try {
                 mWindowManager.updateViewLayout(mScrimView, mScrimParams);
             } catch (Throwable t) {
-                Log.w(TAG, "refresh scrim layout failed", t);
+                PortalLog.w(TAG, "refresh scrim layout failed", t);
             }
         }
 
@@ -517,7 +517,7 @@ public class TransferDockController {
                         try {
                             mWindowManager.updateViewLayout(mScrimView, mScrimParams);
                         } catch (Throwable t) {
-                            Log.w(TAG, "restore scrim layout failed", t);
+                            PortalLog.w(TAG, "restore scrim layout failed", t);
                         }
                     }
                 }
@@ -658,11 +658,11 @@ public class TransferDockController {
 
                 mPanelView.reloadItems();
                 mPanelView.showWithMorph(morphOrigin);
-                Log.i(TAG, "TransferDock drawer panel opened w=" + panelWidth
+                PortalLog.i(TAG, "TransferDock drawer panel opened w=" + panelWidth
                         + " h=" + panelHeight + " top=" + panelTop
                         + " anchored=" + (activeBounds != null) + " right=" + alignRight);
             } catch (Throwable t) {
-                Log.w(TAG, "openDrawer failed", t);
+                PortalLog.w(TAG, "openDrawer failed", t);
             }
         });
     }
@@ -702,7 +702,7 @@ public class TransferDockController {
                     mWindowManager.updateViewLayout(mPanelView, mPanelParams);
                     animatePanelTo(mPanelDragOutX, 240);
                 } catch (Throwable t) {
-                    Log.w(TAG, "onPanelDragStarted panel failed", t);
+                    PortalLog.w(TAG, "onPanelDragStarted panel failed", t);
                 }
             }
             if (mScrimAttached && mScrimView != null && mScrimParams != null) {
@@ -711,10 +711,10 @@ public class TransferDockController {
                     mScrimParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
                     mWindowManager.updateViewLayout(mScrimView, mScrimParams);
                 } catch (Throwable t) {
-                    Log.w(TAG, "onPanelDragStarted scrim failed", t);
+                    PortalLog.w(TAG, "onPanelDragStarted scrim failed", t);
                 }
             }
-            Log.i(TAG, "onPanelDragStarted: panel moved aside, scrim hidden");
+            PortalLog.i(TAG, "onPanelDragStarted: panel moved aside, scrim hidden");
         });
     }
 
@@ -724,7 +724,7 @@ public class TransferDockController {
     public void onPanelDragEnded(boolean success) {
         notifyTransferDockDragState(false);
         mMainHandler.post(() -> {
-            Log.i(TAG, "onPanelDragEnded success=" + success);
+            PortalLog.i(TAG, "onPanelDragEnded success=" + success);
             if (success) {
                 // The drag hid the scrim.  Restore it before the exit
                 // animation; otherwise the next open reuses a GONE,
@@ -736,7 +736,7 @@ public class TransferDockController {
                         mScrimView.setAlpha(1f);
                         mWindowManager.updateViewLayout(mScrimView, mScrimParams);
                     } catch (Throwable t) {
-                        Log.w(TAG, "restore scrim after drag failed", t);
+                        PortalLog.w(TAG, "restore scrim after drag failed", t);
                     }
                 }
                 dismissDrawer();
@@ -747,7 +747,7 @@ public class TransferDockController {
                         mPanelParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
                         mWindowManager.updateViewLayout(mPanelView, mPanelParams);
                     } catch (Throwable t) {
-                        Log.w(TAG, "restore panel failed", t);
+                        PortalLog.w(TAG, "restore panel failed", t);
                     }
                     mPanelView.restoreFromDrag();
                     animatePanelTo(mPanelRestX, 300);
@@ -759,7 +759,7 @@ public class TransferDockController {
                         mScrimView.setVisibility(View.VISIBLE);
                         mScrimView.setAlpha(1f);
                     } catch (Throwable t) {
-                        Log.w(TAG, "restore scrim failed", t);
+                        PortalLog.w(TAG, "restore scrim failed", t);
                     }
                 }
             }
@@ -789,7 +789,7 @@ public class TransferDockController {
             try {
                 mWindowManager.updateViewLayout(mPanelView, mPanelParams);
             } catch (Throwable t) {
-                Log.w(TAG, "panel slide update failed", t);
+                PortalLog.w(TAG, "panel slide update failed", t);
             }
         });
         animator.addListener(new android.animation.AnimatorListenerAdapter() {
@@ -822,6 +822,14 @@ public class TransferDockController {
         });
     }
 
+    public void refreshPanelItems() {
+        mMainHandler.post(() -> {
+            if (mPanelAttached && mPanelView != null) {
+                mPanelView.reloadItems();
+            }
+        });
+    }
+
     private void notifyTransferDockDragState(boolean dragging) {
         TransferDockDragGuard.setDragging(dragging);
         try {
@@ -830,7 +838,7 @@ public class TransferDockController {
             intent.putExtra("state", dragging ? 1 : 0);
             mContext.sendBroadcast(intent);
         } catch (Throwable t) {
-            Log.w(TAG, "notify transfer dock drag state failed", t);
+            PortalLog.w(TAG, "notify transfer dock drag state failed", t);
         }
     }
 

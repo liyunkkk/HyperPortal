@@ -22,7 +22,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.Handler
 import android.os.PowerManager
 import android.text.TextUtils
-import android.util.Log
+import com.github.leaf.hyperportal.util.PortalLog as Log
 import android.util.LruCache
 import android.view.DragEvent
 import android.view.Gravity
