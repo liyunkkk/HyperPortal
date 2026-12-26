@@ -155,7 +155,6 @@ class TextSegmentationActivity : ComponentActivity() {
                     },
                     onCopy = { text -> copyText(text) },
                     onSearchWeb = { text -> openSearch(text, BoomActionHandler.SEARCH_WEB) },
-                    onSearchDict = { text -> openSearch(text, BoomActionHandler.SEARCH_DICTIONARY) },
                     onTranslate = { text -> ScreenRecActionExecutor.translateText(this, text) },
                     onShare = { text -> shareText(text) },
                     onSplitSelected = {

@@ -31,8 +31,8 @@ android {
         applicationId = "com.github.leaf.hyperportal"
         minSdk = 34
         targetSdk = 37
-        versionCode = 31
-        versionName = "0.3.0-ai20"
+        versionCode = 32
+        versionName = "0.3.0-ai21"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

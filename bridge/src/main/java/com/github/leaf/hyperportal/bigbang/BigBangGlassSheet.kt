@@ -74,7 +74,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.Copy
 import top.yukonga.miuix.kmp.icon.symbol.Cut
 import top.yukonga.miuix.kmp.icon.symbol.Edit
-import top.yukonga.miuix.kmp.icon.symbol.Notes
 import top.yukonga.miuix.kmp.icon.symbol.Ok
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.icon.symbol.SelectAll
@@ -110,7 +109,6 @@ internal fun BigBangGlassContent(
     onDone: (String) -> Unit,
     onCopy: (String) -> Unit,
     onSearchWeb: (String) -> Unit,
-    onSearchDict: (String) -> Unit,
     onTranslate: (String) -> Unit,
     onShare: (String) -> Unit,
     onSplitSelected: () -> Unit,
@@ -374,13 +372,6 @@ internal fun BigBangGlassContent(
                                     contentDescription = "搜索",
                                     enabled = activeText.isNotBlank(),
                                     onClick = { onSearchWeb(activeText) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                SheetActionItem(
-                                    symbol = MiuixIcons.Symbol.Notes,
-                                    contentDescription = "词典",
-                                    enabled = activeText.isNotBlank(),
-                                    onClick = { onSearchDict(activeText) },
                                     modifier = Modifier.weight(1f),
                                 )
                                 SheetActionItem(
