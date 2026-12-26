@@ -155,7 +155,7 @@ class TextSegmentationActivity : ComponentActivity() {
                     },
                     onCopy = { text -> copyText(text) },
                     onSearchWeb = { text -> openSearch(text, BoomActionHandler.SEARCH_WEB) },
-                    onTranslate = { text -> ScreenRecActionExecutor.translateText(this, text) },
+                    onTranslate = { text -> translateTextWithOwnAi(text) },
                     onShare = { text -> shareText(text) },
                     onSplitSelected = {
                         val (nextTokens, nextSelected) =
@@ -397,6 +397,17 @@ class TextSegmentationActivity : ComponentActivity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
             }
             window.attributes = lp
+        }
+    }
+
+    /** 翻译走「AI 翻译与自定义角色」：已配置 AI 时用 AiTranslateDialog，未配置才回退系统翻译。 */
+    private fun translateTextWithOwnAi(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        if (com.github.leaf.hyperportal.ai.AiRoleSettings.read(this).isConfigured()) {
+            com.github.leaf.hyperportal.ai.AiTranslateDialog.show(this, trimmed)
+        } else {
+            ScreenRecActionExecutor.translateText(this, trimmed)
         }
     }
 
